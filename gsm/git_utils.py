@@ -4,15 +4,28 @@ from pathlib import Path
 from typing import Optional
 
 
-def _run_git(args: list, cwd: Optional[str] = None) -> subprocess.CompletedProcess:
-    result = subprocess.run(
-        ["git"] + args, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+def _run_git(args: list, cwd: Optional[str] = None, timeout: float = 120) -> subprocess.CompletedProcess:
+    prefix = ["git"]
+    if os.name == "nt" and "core.longpaths=true" not in args:
+        prefix += ["-c", "core.longpaths=true"]
+    cmd = prefix + args
+    proc = subprocess.Popen(
+        cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", errors="replace",
     )
-    return result
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+    except subprocess.TimeoutExpired:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
+        else:
+            proc.kill()
+        raise subprocess.TimeoutExpired(cmd, timeout)
 
 
-def _run_git_lines(args: list, cwd: Optional[str] = None) -> dict:
-    r = _run_git(args, cwd)
+def _run_git_lines(args: list, cwd: Optional[str] = None, timeout: float = 120) -> dict:
+    r = _run_git(args, cwd, timeout=timeout)
     lines = [l.strip() for l in r.stdout.strip().splitlines() if l.strip()] if r.stdout else []
     err_lines = [l.strip() for l in r.stderr.strip().splitlines() if l.strip()] if r.stderr else []
     return {"success": r.returncode == 0, "stdout": r.stdout.strip(), "stderr": r.stderr.strip(),
@@ -79,8 +92,29 @@ def _auto_clean_stale_lock(project_path: str) -> bool:
     return False
 
 
-def get_status(project_path: str) -> dict:
-    result = {"branch": "unknown", "has_conflict": False, "files": [], "ahead": 0, "behind": 0, "is_locked": False}
+def _parse_branch_header(header_line: str) -> tuple[str, int, int]:
+    """Parse `## branch...upstream [ahead N, behind M]` from `git status -b`."""
+    import re
+    info = header_line[3:].strip()
+    ahead, behind = 0, 0
+    if info.startswith("No commits yet on "):
+        return info[len("No commits yet on "):].strip(), 0, 0
+    if info.startswith("HEAD (no branch)"):
+        return "HEAD", 0, 0
+    m = re.search(r"\s+\[(.+?)\]$", info)
+    if m:
+        bracket = m.group(1)
+        info = info[:m.start()]
+        ma = re.search(r"ahead\s+(\d+)", bracket)
+        mb = re.search(r"behind\s+(\d+)", bracket)
+        if ma: ahead = int(ma.group(1))
+        if mb: behind = int(mb.group(1))
+    branch = info.split("...", 1)[0].strip()
+    return branch or "unknown", ahead, behind
+
+
+def get_status(project_path: str, untracked: str = "all", timeout: float = 8.0, max_files: int = 1500) -> dict:
+    result = {"branch": "unknown", "has_conflict": False, "files": [], "total_files": 0, "truncated": False, "ahead": 0, "behind": 0, "is_locked": False}
     if not is_git_repo(project_path):
         return result
 
@@ -90,13 +124,43 @@ def get_status(project_path: str) -> dict:
     if result["is_locked"] and _auto_clean_stale_lock(project_path):
         result["is_locked"] = False
 
-    r = _run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=project_path)
-    result["branch"] = r.stdout.strip() if r.returncode == 0 else "HEAD (detached)"
-    # Use core.quotepath=false so Unicode/diacritics filenames aren't octal escaped
-    r = _run_git(["-c", "core.quotepath=false", "status", "--porcelain", "-uall"], cwd=project_path)
-    if r.returncode == 0:
+    # Single git status call with -b and --no-renames to avoid O(N^2) hangs on huge repos
+    r = None
+    try:
+        r = _run_git(
+            ["--no-optional-locks", "-c", "core.quotepath=false", "status", "--porcelain", "-b", "--no-renames", f"-u{untracked}"],
+            cwd=project_path,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        # Fallback to faster -unormal --ignore-submodules=dirty instead of returning 0 files
+        try:
+            r = _run_git(
+                ["--no-optional-locks", "-c", "core.quotepath=false", "status", "--porcelain", "-b", "--no-renames", "-unormal", "--ignore-submodules=dirty"],
+                cwd=project_path,
+                timeout=6.0,
+            )
+        except subprocess.TimeoutExpired:
+            try:
+                rb = _run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=project_path, timeout=2)
+                if rb.returncode == 0:
+                    result["branch"] = rb.stdout.strip() or "HEAD"
+            except Exception:
+                pass
+            result["timed_out"] = True
+            return result
+
+    if r and r.returncode == 0:
         for raw_line in r.stdout.splitlines():
-            if not raw_line or len(raw_line) < 3:
+            if not raw_line:
+                continue
+            if raw_line.startswith("## "):
+                branch, ahead, behind = _parse_branch_header(raw_line)
+                result["branch"] = branch
+                result["ahead"] = ahead
+                result["behind"] = behind
+                continue
+            if len(raw_line) < 3:
                 continue
             xy = raw_line[:2]
             filename = raw_line[3:].strip()
@@ -108,15 +172,51 @@ def get_status(project_path: str) -> dict:
                 if filename.startswith('"') and filename.endswith('"'):
                     filename = filename[1:-1]
             status = _parse_porcelain(xy)
-            result["files"].append({"path": filename, "status": status})
-            if status == "Conflict": result["has_conflict"] = True
-    r = _run_git(["rev-list", "--count", "--left-right", "@{upstream}...HEAD"], cwd=project_path)
-    if r.returncode == 0:
-        parts = r.stdout.strip().split("\t")
-        if len(parts) == 2:
-            try: result["behind"], result["ahead"] = int(parts[0]), int(parts[1])
-            except ValueError: pass
+            if status == "Conflict":
+                result["has_conflict"] = True
+            result["total_files"] += 1
+            if len(result["files"]) < max_files:
+                result["files"].append({"path": filename, "status": status})
+            else:
+                result["truncated"] = True
     return result
+
+
+def get_status_summary(project_path: str, timeout: float = 2.0) -> dict:
+    """Fast status summary for sidebar/dashboard without scanning deep untracked trees."""
+    if not project_path or not is_git_repo(project_path):
+        return {"branch": "—", "has_changes": False, "has_conflict": False}
+    try:
+        r = _run_git(
+            ["--no-optional-locks", "-c", "core.quotepath=false", "status", "--porcelain", "-b", "--no-renames", "-unormal", "--ignore-submodules=dirty"],
+            cwd=project_path,
+            timeout=timeout,
+        )
+        if r.returncode != 0:
+            return {"branch": "?", "has_changes": False, "has_conflict": False}
+        branch = "—"
+        has_changes = False
+        has_conflict = False
+        for raw_line in r.stdout.splitlines():
+            if not raw_line:
+                continue
+            if raw_line.startswith("## "):
+                branch, _, _ = _parse_branch_header(raw_line)
+                continue
+            has_changes = True
+            if raw_line[:2] in ("UU", "AA", "DD", "AU", "UD", "UA", "DU"):
+                has_conflict = True
+                break
+        return {"branch": branch, "has_changes": has_changes, "has_conflict": has_conflict}
+    except subprocess.TimeoutExpired:
+        try:
+            rb = _run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=project_path, timeout=1.5)
+            branch = rb.stdout.strip() if rb.returncode == 0 else "…"
+        except Exception:
+            branch = "…"
+        return {"branch": branch, "has_changes": False, "has_conflict": False}
+    except Exception:
+        return {"branch": "?", "has_changes": False, "has_conflict": False}
 
 
 def _parse_porcelain(xy: str) -> str:
@@ -253,7 +353,7 @@ def git_init(project_path: str) -> dict:
 
 def git_stage_file(project_path: str, file_path: str) -> dict:
     _auto_clean_stale_lock(project_path)
-    return _run_git_lines(["add", file_path], cwd=project_path)
+    return _run_git_lines(["-c", "core.longpaths=true", "add", file_path], cwd=project_path)
 
 
 def git_unstage_file(project_path: str, file_path: str) -> dict:
@@ -263,7 +363,7 @@ def git_unstage_file(project_path: str, file_path: str) -> dict:
 
 def git_stage_all(project_path: str) -> dict:
     _auto_clean_stale_lock(project_path)
-    return _run_git_lines(["add", "-A"], cwd=project_path)
+    return _run_git_lines(["-c", "core.longpaths=true", "add", "-A", "--ignore-errors"], cwd=project_path)
 
 
 def git_stage_all_progress(project_path: str, chunk_size: int = 5):
@@ -285,10 +385,32 @@ def git_stage_all_progress(project_path: str, chunk_size: int = 5):
         }
         return
 
-    # Query all modified/untracked files
-    r = _run_git(["-c", "core.quotepath=false", "status", "--porcelain", "-uall"], cwd=project_path)
-    if r.returncode != 0:
-        yield {"success": False, "error": r.stderr.strip() or "Git status failed", "percent": 0, "current": 0, "total": 0}
+    # Query all modified/untracked files (with --no-optional-locks & --no-renames to prevent hangs)
+    r = None
+    try:
+        r = _run_git(
+            ["--no-optional-locks", "-c", "core.quotepath=false", "status", "--porcelain", "--no-renames", "-uall"],
+            cwd=project_path,
+            timeout=10.0,
+        )
+    except subprocess.TimeoutExpired:
+        try:
+            r = _run_git(
+                ["--no-optional-locks", "-c", "core.quotepath=false", "status", "--porcelain", "--no-renames", "-unormal", "--ignore-submodules=dirty"],
+                cwd=project_path,
+                timeout=8.0,
+            )
+        except subprocess.TimeoutExpired:
+            # Fallback: stage all directly in one command
+            r_direct = _run_git(["-c", "core.longpaths=true", "add", "-A", "--ignore-errors"], cwd=project_path, timeout=120.0)
+            if r_direct.returncode == 0:
+                yield {"success": True, "done": True, "percent": 100, "current": 1, "total": 1, "message": "Đã stage tất cả thay đổi."}
+            else:
+                yield {"success": False, "error": r_direct.stderr.strip() or "Git add -A failed", "percent": 0, "current": 0, "total": 0}
+            return
+
+    if not r or r.returncode != 0:
+        yield {"success": False, "error": (r.stderr.strip() if r else "") or "Git status failed", "percent": 0, "current": 0, "total": 0}
         return
 
     files_to_add = []
@@ -329,6 +451,29 @@ def git_stage_all_progress(project_path: str, chunk_size: int = 5):
         "total": total,
         "file": files_to_add[0]
     }
+
+    # For large batches (>200 files), run a single `git add -A` to avoid rewriting .git/index hundreds of times
+    if total > 200:
+        yield {"success": True, "done": False, "percent": 15, "current": 0, "total": total, "file": f"Đang stage {total} file..."}
+        r_bulk = _run_git(["-c", "core.longpaths=true", "add", "-A", "--ignore-errors"], cwd=project_path, timeout=180.0)
+        has_staged = False
+        if r_bulk.returncode != 0:
+            r_chk = _run_git(["diff", "--cached", "--quiet"], cwd=project_path, timeout=10.0)
+            has_staged = (r_chk.returncode == 1)
+        if r_bulk.returncode == 0 or has_staged:
+            warn_msg = r_bulk.stderr.strip()[:400] if r_bulk.returncode != 0 and r_bulk.stderr else None
+            yield {
+                "success": True,
+                "done": True,
+                "percent": 100,
+                "current": total,
+                "total": total,
+                "message": f"Đã stage {total} file" + (" (có cảnh báo file bị bỏ qua)." if warn_msg else "."),
+                "warnings": [warn_msg] if warn_msg else None,
+            }
+        else:
+            yield {"success": False, "error": r_bulk.stderr.strip() or "git add -A failed", "percent": 0, "current": 0, "total": total}
+        return
 
     if chunk_size is None or chunk_size <= 5:
         if total > 500:
@@ -405,9 +550,33 @@ def git_stage_all_progress(project_path: str, chunk_size: int = 5):
     }
 
 
-def git_commit(project_path: str, message: str) -> dict:
+def git_commit(project_path: str, message: str, allow_mass_delete: bool = False, mass_delete_threshold: int = 100) -> dict:
     _auto_clean_stale_lock(project_path)
-    return _run_git_lines(["commit", "-m", message], cwd=project_path)
+    if not allow_mass_delete and mass_delete_threshold > 0:
+        r_del = _run_git(["diff", "--cached", "--name-only", "--diff-filter=D"], cwd=project_path, timeout=30)
+        if r_del.returncode == 0 and r_del.stdout:
+            deleted_files = [l.strip() for l in r_del.stdout.splitlines() if l.strip()]
+            if len(deleted_files) >= mass_delete_threshold:
+                from collections import Counter
+                top_dirs = Counter("/".join(p.split("/")[:2]) for p in deleted_files).most_common(5)
+                summary = ", ".join(f"{d} ({cnt})" for d, cnt in top_dirs)
+                err_msg = (
+                    f"CHẶN COMMIT AN TOÀN: Phát hiện xóa hàng loạt {len(deleted_files)} file "
+                    f"(ngưỡng {mass_delete_threshold}): {summary}. "
+                    "Kiểm tra lại git status hoặc xác nhận allow_mass_delete nếu bạn thực sự muốn xóa."
+                )
+                return {
+                    "success": False,
+                    "mass_delete_blocked": True,
+                    "deleted_count": len(deleted_files),
+                    "stdout": "",
+                    "stderr": err_msg,
+                    "error": err_msg,
+                    "lines": [],
+                    "error_lines": [err_msg],
+                    "returncode": 1,
+                }
+    return _run_git_lines(["-c", "gc.auto=0", "commit", "-m", message], cwd=project_path, timeout=300)
 
 
 def git_push(project_path: str, remote: str = "origin", branch: str = "", force: bool = False) -> dict:

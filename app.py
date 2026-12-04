@@ -14,11 +14,11 @@ from flask import Flask, render_template, request, jsonify, send_file, Response,
 from gsm.config import DATA_DIR, APP_NAME, APP_VERSION, DEFAULT_PORT
 from gsm.storage import (
     load_projects, save_projects, load_settings, save_settings,
-    get_token, set_token, update_project_ota,
+    get_token, set_token, update_project_ota, update_project_ota_config,
     get_saved_git_authors, save_git_author_profile, delete_saved_git_author,
 )
 from gsm.git_utils import (
-    is_git_repo, get_status, get_recent_commits, clone_repo,
+    is_git_repo, get_status, get_status_summary, get_recent_commits, clone_repo,
     open_in_fork, setup_multi_push, has_multi_push,
     git_init, git_stage_file, git_unstage_file, git_stage_all, git_stage_all_progress,
     git_commit, git_push, git_push_all, git_pull, git_fetch, git_push_tag, git_unlock, git_check_index_lock,
@@ -58,9 +58,13 @@ def index():
 
 @app.route("/api/projects", methods=["GET"])
 def api_list_projects():
+    from concurrent.futures import ThreadPoolExecutor
     projects = load_projects()
-    for p in projects:
-        p["status_summary"] = _cached_status(p)
+    if projects:
+        with ThreadPoolExecutor(max_workers=min(8, len(projects))) as pool:
+            summaries = list(pool.map(_cached_status, projects))
+        for p, summary in zip(projects, summaries):
+            p["status_summary"] = summary
     return jsonify(projects)
 
 
@@ -179,6 +183,29 @@ def api_project_toggle_ota(project_id):
     if not ok:
         return jsonify({"error": "Không tìm thấy"}), 404
     return jsonify({"success": True, "enable_ota": enable})
+
+
+@app.route("/api/projects/<project_id>/ota-config", methods=["GET", "POST"])
+def api_project_ota_config(project_id):
+    """Lấy hoặc lưu cấu hình file phát hành OTA tùy ý (HTML, tài liệu, file bổ sung)."""
+    project = _find_project(project_id)
+    if not project:
+        return jsonify({"error": "Không tìm thấy dự án"}), 404
+
+    if request.method == "POST":
+        data = request.get_json(silent=True) or {}
+        ok = update_project_ota_config(project_id, data)
+        if not ok:
+            return jsonify({"error": "Lưu cấu hình thất bại"}), 500
+        return jsonify({"success": True, "message": "Đã lưu cấu hình file OTA thành công!"})
+
+    return jsonify({
+        "ota_extra_files": project.get("ota_extra_files", []),
+        "ota_apk_path": project.get("ota_apk_path", ""),
+        "ota_bin_path": project.get("ota_bin_path", ""),
+        "ota_oled_bin_path": project.get("ota_oled_bin_path", ""),
+        "ota_public_repo_url": project.get("ota_public_repo_url", ""),
+    })
 
 
 @app.route("/api/projects/<project_id>/init-ota-template", methods=["POST"])
@@ -350,7 +377,13 @@ def api_project_status(project_id):
     path = project.get("path", "")
     if not path or not os.path.isdir(path): return jsonify({"error": "Thư mục không tồn tại"}), 404
     if not is_git_repo(path): return jsonify({"error": "Không phải git repo"}), 400
-    return jsonify(get_status(path))
+    status = get_status(path)
+    _update_status_cache(project_id, {
+        "branch": status.get("branch", "—"),
+        "has_changes": len(status.get("files", [])) > 0,
+        "has_conflict": status.get("has_conflict", False),
+    })
+    return jsonify(status)
 
 
 @app.route("/api/projects/<project_id>/commits", methods=["GET"])
@@ -466,7 +499,7 @@ def api_git_command(project_id, cmd):
         "stage_file":    lambda: _git_result(git_stage_file(path, data.get("file", ""))),
         "unstage_file":  lambda: _git_result(git_unstage_file(path, data.get("file", ""))),
         "stage_all":     lambda: _git_result(git_stage_all(path)),
-        "commit":        lambda: _git_result(git_commit(path, data.get("message", ""))),
+        "commit":        lambda: _git_result(git_commit(path, data.get("message", ""), allow_mass_delete=bool(data.get("allow_mass_delete", False)))),
         "push":          _do_push,
         "push_all":      lambda: _git_result(git_push_all(path, data.get("force", False))),
         "pull":          lambda: _git_result(git_pull(path, data.get("remote", "origin"), data.get("branch", ""))),
@@ -571,8 +604,10 @@ def api_create_remote(project_id):
     platform = data.get("platform", "")
     private = data.get("private", False)
     description = data.get("description", "")
-    name = project.get("name", "")
-    if not name: return jsonify({"error": "Tên không hợp lệ"}), 400
+    raw_name = data.get("name", "").strip() or project.get("name", "").strip()
+    import re
+    name = re.sub(r"[^\w.-]+", "-", raw_name).strip("-.")
+    if not name: return jsonify({"error": "Tên repository không hợp lệ"}), 400
     settings = load_settings()
 
     # ── Handle 'both' platform ────────────────────────────────────────────
@@ -1046,6 +1081,13 @@ def api_ota_detect(project_id):
 
     local_path = project.get("path", "")
     data = find_release_assets(local_path)
+
+    # Khôi phục các cấu hình và danh sách file tùy ý đã lưu của người dùng
+    data["saved_extra_files"] = project.get("ota_extra_files", [])
+    data["saved_apk_path"] = project.get("ota_apk_path", "")
+    data["saved_bin_path"] = project.get("ota_bin_path", "")
+    data["saved_oled_bin_path"] = project.get("ota_oled_bin_path", "")
+    data["saved_public_repo_url"] = project.get("ota_public_repo_url", "")
     return jsonify(data)
 
 
@@ -1075,14 +1117,14 @@ def api_create_ota_release(project_id):
     if not tag_name:
         return jsonify({"error": "Thiếu Tag Name (ví dụ: v1.0.1)"}), 400
 
-    # Ghi nhớ ota_public_repo_url vào project settings nếu có thay đổi
-    if public_repo_url and project.get("ota_public_repo_url") != public_repo_url:
-        project["ota_public_repo_url"] = public_repo_url
-        for p in projects:
-            if p["id"] == project_id:
-                p["ota_public_repo_url"] = public_repo_url
-                break
-        save_projects(projects)
+    # Tự động lưu vĩnh viễn cấu hình file phát hành và danh sách file tùy ý vào dự án
+    update_project_ota_config(project_id, {
+        "ota_extra_files": extra_files,
+        "ota_apk_path": apk_path,
+        "ota_bin_path": bin_path,
+        "ota_oled_bin_path": oled_bin_path,
+        "ota_public_repo_url": public_repo_url,
+    })
 
     logs = []
     local_path = project.get("path", "")
@@ -1453,15 +1495,36 @@ def api_create_ota_release(project_id):
     return jsonify({"success": True, "logs": logs, "apk_url": final_apk_url, "bin_url": final_bin_url, "oled_bin_url": final_oled_bin_url})
 
 
+import time as _time
+import threading as _threading
+
+_STATUS_CACHE: dict[str, tuple[float, dict]] = {}
+_STATUS_CACHE_LOCK = _threading.Lock()
+_STATUS_CACHE_TTL = 15.0
+
+
+def _update_status_cache(project_id: str, summary: dict) -> None:
+    if not project_id:
+        return
+    with _STATUS_CACHE_LOCK:
+        _STATUS_CACHE[project_id] = (_time.monotonic(), summary)
+
+
 def _cached_status(project: dict) -> dict:
+    pid = project.get("id", "")
     path = project.get("path", "")
+    now = _time.monotonic()
+    if pid:
+        with _STATUS_CACHE_LOCK:
+            cached = _STATUS_CACHE.get(pid)
+            if cached and (now - cached[0]) < _STATUS_CACHE_TTL:
+                return cached[1]
     if not path or not is_git_repo(path):
-        return {"branch": "—", "has_changes": False, "has_conflict": False}
-    try:
-        status = get_status(path)
-        return {"branch": status.get("branch", "—"), "has_changes": len(status.get("files", [])) > 0, "has_conflict": status.get("has_conflict", False)}
-    except Exception:
-        return {"branch": "?", "has_changes": False, "has_conflict": False}
+        summary = {"branch": "—", "has_changes": False, "has_conflict": False}
+    else:
+        summary = get_status_summary(path, timeout=2.0)
+    _update_status_cache(pid, summary)
+    return summary
 
 def _run_simple_git(cwd: str, *args: str) -> None:
     import subprocess
@@ -1492,7 +1555,7 @@ def main():
     log.info(f"  Server:   http://127.0.0.1:{port}")
     log.info("=" * 50)
     open_browser(port, delay=1.5)
-    app.run(host="127.0.0.1", port=port, debug=False, use_reloader=False)
+    app.run(host="127.0.0.1", port=port, debug=False, use_reloader=False, threaded=True)
 
 if __name__ == "__main__":
     main()

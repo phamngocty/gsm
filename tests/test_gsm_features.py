@@ -729,6 +729,99 @@ class TestRemoteCreationFixes(unittest.TestCase):
         self.assertIn(["remote", "set-url", "--add", "--push", "origin", "http://gitea.local/repo.git"], calls)
 
 
+class TestOtaConfigSaveAndRestore(unittest.TestCase):
+    @patch("app.save_projects")
+    @patch("app.load_projects")
+    @patch("gsm.storage.save_projects")
+    @patch("gsm.storage.load_projects")
+    def test_update_project_ota_config_and_api(self, mock_storage_load, mock_storage_save, mock_app_load, mock_app_save):
+        import app
+        from gsm.storage import update_project_ota_config
+        fake_projects = [
+            {"id": "proj_ota_1", "name": "TYMAP", "path": "C:\\fake\\tymap"}
+        ]
+        mock_storage_load.return_value = fake_projects
+        mock_app_load.return_value = fake_projects
+
+        # Test update_project_ota_config
+        cfg = {
+            "ota_extra_files": [
+                {"label": "Web HTML", "path": "C:\\web\\index.html"},
+                {"label": "Doc PDF", "path": "C:\\doc\\manual.pdf"}
+            ],
+            "ota_apk_path": "C:\\build\\app.apk",
+            "ota_bin_path": "C:\\build\\firmware.bin",
+            "ota_oled_bin_path": "C:\\build\\oled.bin",
+            "ota_public_repo_url": "https://github.com/phamngocty/tymapwebside.git"
+        }
+        ok = update_project_ota_config("proj_ota_1", cfg)
+        self.assertTrue(ok)
+        self.assertEqual(fake_projects[0]["ota_apk_path"], "C:\\build\\app.apk")
+        self.assertEqual(len(fake_projects[0]["ota_extra_files"]), 2)
+        self.assertEqual(fake_projects[0]["ota_extra_files"][0]["label"], "Web HTML")
+
+        # Test GET /api/projects/proj_ota_1/ota-config
+        client = app.app.test_client()
+        res = client.get("/api/projects/proj_ota_1/ota-config")
+        self.assertEqual(res.status_code, 200)
+        data = res.get_json()
+        self.assertEqual(data["ota_apk_path"], "C:\\build\\app.apk")
+        self.assertEqual(len(data["ota_extra_files"]), 2)
+
+        # Test POST /api/projects/proj_ota_1/ota-config
+        new_cfg = {
+            "ota_extra_files": [{"label": "New HTML", "path": "C:\\web2\\index.html"}],
+            "ota_apk_path": "C:\\build2\\app.apk",
+            "ota_bin_path": "C:\\build2\\firmware.bin",
+            "ota_oled_bin_path": "",
+            "ota_public_repo_url": ""
+        }
+        res_post = client.post("/api/projects/proj_ota_1/ota-config", json=new_cfg)
+        self.assertEqual(res_post.status_code, 200)
+        self.assertTrue(res_post.get_json()["success"])
+        self.assertEqual(fake_projects[0]["ota_apk_path"], "C:\\build2\\app.apk")
+        self.assertEqual(fake_projects[0]["ota_extra_files"][0]["label"], "New HTML")
+
+        # Test GET /api/projects/proj_ota_1/ota-detect returns saved config
+        with patch("app.find_release_assets") as mock_find:
+            mock_find.return_value = {"suggested_tag": "v1.0.0"}
+            res_detect = client.get("/api/projects/proj_ota_1/ota-detect")
+            self.assertEqual(res_detect.status_code, 200)
+            det_data = res_detect.get_json()
+            self.assertEqual(det_data["saved_extra_files"], [{"label": "New HTML", "path": "C:\\web2\\index.html"}])
+            self.assertEqual(det_data["saved_apk_path"], "C:\\build2\\app.apk")
+
+
+class TestMassDeleteGuard(unittest.TestCase):
+    def test_git_commit_blocks_mass_deletion_and_allows_override(self):
+        import tempfile
+        from pathlib import Path
+        from gsm.git_utils import git_commit, git_stage_all, _run_git
+
+        with tempfile.TemporaryDirectory() as tmp:
+            _run_git(["init"], cwd=tmp)
+            _run_git(["config", "user.email", "test@example.com"], cwd=tmp)
+            _run_git(["config", "user.name", "Tester"], cwd=tmp)
+            for i in range(5):
+                (Path(tmp) / f"f{i}.txt").write_text("hello", encoding="utf-8")
+            git_stage_all(tmp)
+            r0 = git_commit(tmp, "init", mass_delete_threshold=3)
+            self.assertTrue(r0["success"])
+
+            # Delete 4 files (>= threshold 3)
+            for i in range(4):
+                (Path(tmp) / f"f{i}.txt").unlink()
+            git_stage_all(tmp)
+
+            blocked = git_commit(tmp, "accidental wipe", mass_delete_threshold=3)
+            self.assertFalse(blocked["success"])
+            self.assertTrue(blocked.get("mass_delete_blocked"))
+            self.assertEqual(blocked.get("deleted_count"), 4)
+
+            allowed = git_commit(tmp, "confirmed wipe", allow_mass_delete=True, mass_delete_threshold=3)
+            self.assertTrue(allowed["success"])
+
+
 if __name__ == "__main__":
     unittest.main()
 
