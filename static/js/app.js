@@ -1,12 +1,37 @@
 /**
- * Git Smart Manager — Full GitHub-like UI
+ * Git Smart Manager — Modular Vue 3 ES Module App
  */
+import { iconSvg } from './icons.js';
+import { api, gitCmd, toast } from './api.js';
+import {
+    DEFAULT_WORKSPACE_LAYOUT,
+    getInitialTheme,
+    applyTheme,
+    loadLayoutPrefs,
+    saveLayoutPrefs,
+    loadWorkspaceLayout,
+    saveWorkspaceLayout,
+} from './state.js';
+import { countDiffLines, isLargeOrBinaryDiff, buildSplitRows } from './diff_viewer.js';
+import { buildPaletteItems } from './command_palette.js';
+
 const { createApp, ref, computed, onMounted, watch } = Vue;
 
 const app = createApp({
     compilerOptions: { delimiters: ['[[', ']]'] },
 
     setup() {
+        // ── Theme & Layout ──
+        const theme = ref(applyTheme(getInitialTheme()));
+        function toggleTheme() {
+            theme.value = applyTheme(theme.value === 'dark' ? 'light' : 'dark');
+        }
+        function icon(name, size = 15) {
+            return iconSvg(name, size);
+        }
+
+        const layoutPrefs = loadLayoutPrefs();
+
         // ── Navigation ──
         const navTab = ref('home');
         function goHome() { navTab.value = 'home'; selectedProject.value = null; }
@@ -18,8 +43,67 @@ const app = createApp({
         const searchQuery = ref('');
         const selectedBranch = ref('');
 
-        // Resizable panel widths
-        const sidebarWidth = ref(200);
+        // Resizable panel widths & customizable workspace layout
+        const sidebarWidth = ref(layoutPrefs.sidebarWidth);
+        const sidebarCollapsed = ref(layoutPrefs.sidebarCollapsed);
+        function toggleSidebar() {
+            sidebarCollapsed.value = !sidebarCollapsed.value;
+            saveLayoutPrefs({ sidebarCollapsed: sidebarCollapsed.value });
+        }
+        const workspaceLayout = ref(loadWorkspaceLayout());
+        function toggleLayoutOption(key) {
+            workspaceLayout.value[key] = !workspaceLayout.value[key];
+            saveWorkspaceLayout(workspaceLayout.value);
+        }
+        function applyLayoutPreset(preset) {
+            if (preset === 'all') {
+                workspaceLayout.value.showChangesPane = true;
+                workspaceLayout.value.showDiffPane = true;
+                workspaceLayout.value.showGraphPane = true;
+            } else if (preset === 'commit') {
+                workspaceLayout.value.showChangesPane = true;
+                workspaceLayout.value.showDiffPane = true;
+                workspaceLayout.value.showGraphPane = false;
+            } else if (preset === 'history') {
+                workspaceLayout.value.showChangesPane = false;
+                workspaceLayout.value.showDiffPane = true;
+                workspaceLayout.value.showGraphPane = true;
+            }
+            saveWorkspaceLayout(workspaceLayout.value);
+        }
+        function resetWorkspaceLayout() {
+            workspaceLayout.value = { ...DEFAULT_WORKSPACE_LAYOUT };
+            saveWorkspaceLayout(workspaceLayout.value);
+            toast('Đã khôi phục bố cục mặc định', 'info');
+        }
+        function startResizeChangesPane(e) {
+            const startX = e.clientX;
+            const startW = workspaceLayout.value.changesPaneWidth;
+            const onMove = (ev) => {
+                workspaceLayout.value.changesPaneWidth = Math.min(560, Math.max(220, startW + (ev.clientX - startX)));
+            };
+            const onUp = () => {
+                document.removeEventListener('mousemove', onMove);
+                document.removeEventListener('mouseup', onUp);
+                saveWorkspaceLayout(workspaceLayout.value);
+            };
+            document.addEventListener('mousemove', onMove);
+            document.addEventListener('mouseup', onUp);
+        }
+        function startResizeGraphPane(e) {
+            const startX = e.clientX;
+            const startW = workspaceLayout.value.graphPaneWidth;
+            const onMove = (ev) => {
+                workspaceLayout.value.graphPaneWidth = Math.min(640, Math.max(260, startW - (ev.clientX - startX)));
+            };
+            const onUp = () => {
+                document.removeEventListener('mousemove', onMove);
+                document.removeEventListener('mouseup', onUp);
+                saveWorkspaceLayout(workspaceLayout.value);
+            };
+            document.addEventListener('mousemove', onMove);
+            document.addEventListener('mouseup', onUp);
+        }
         const treeWidth = ref(280);
         const isResizingSidebar = ref(false);
         const isResizingTree = ref(false);
@@ -156,6 +240,7 @@ const app = createApp({
         const commitMessage = ref('');
         const commitDescription = ref('');
         const commitResult = ref(null);
+        const committing = ref(false);
         const autoPushAfterCommit = ref(false);
         const stagedCount = computed(() => {
             return projectStatus.value.files ? projectStatus.value.files.filter(f =>
@@ -173,8 +258,8 @@ const app = createApp({
             error: ''
         });
 
-        // Project Main Navigation Tab ('graph' | 'changes' | 'branches' | 'releases')
-        const projectMainTab = ref('graph');
+        // Project Main Navigation Tab ('unified' | 'branches' | 'files' | 'ota')
+        const projectMainTab = ref('unified');
         const branchSearchQuery = ref('');
         const branchCreateFrom = ref('');
 
@@ -306,19 +391,30 @@ const app = createApp({
         });
 
         // ── Lifecycle ──
+        let isAutoRefreshing = false;
         onMounted(async () => {
-            await loadProjects();
-            await loadSettings();
-            fetchDashboardGiteaRepos();
+            Promise.allSettled([
+                loadProjects(),
+                loadSettings(),
+                fetchDashboardGiteaRepos(),
+            ]);
 
             // Keyboard shortcuts
             document.addEventListener('keydown', (e) => {
+                // Ctrl+K / Cmd+K: Command Palette
+                if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+                    e.preventDefault();
+                    if (commandPaletteOpen.value) closeCommandPalette();
+                    else openCommandPalette();
+                    return;
+                }
                 // Ctrl+Enter: Commit
-                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && showCommitPanel.value) {
-                    executeCommit();
+                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && (showCommitPanel.value || (selectedProject.value && (projectMainTab.value === 'unified' || projectMainTab.value === 'changes')))) {
+                    if (commitMessage.value.trim()) executeCommit();
                 }
                 // Escape: close panels
                 if (e.key === 'Escape') {
+                    commandPaletteOpen.value = false;
                     showCommitPanel.value = false;
                     showBranchPanel.value = false;
                     contextMenu.value.visible = false;
@@ -340,33 +436,35 @@ const app = createApp({
             // ── Auto-refresh ──
             // Refresh selected project status/log/graph every 30s
             setInterval(async () => {
-                if (!selectedProject.value) return;
+                if (!selectedProject.value || document.hidden || isAutoRefreshing) return;
+                isAutoRefreshing = true;
+                const pid = selectedProject.value.id;
                 try {
-                    const status = await api(`/api/projects/${selectedProject.value.id}/status`);
-                    projectStatus.value = status;
-                    updateProjectStatus(selectedProject.value.id, status);
-                } catch (_) {}
-                try {
-                    const log = await gitCmd(selectedProject.value.id, 'log', { limit: 30 });
-                    commitLog.value = Array.isArray(log) ? log : [];
-                } catch (_) {}
-                try {
-                    const g = await gitCmd(selectedProject.value.id, 'graph', { limit: 50, all: true });
-                    graphData.value = Array.isArray(g) ? g : [];
-                } catch (_) {}
-                try {
-                    const bs = await gitCmd(selectedProject.value.id, 'branch_list');
-                    branches.value = Array.isArray(bs) ? bs : [];
-                } catch (_) {}
-                try {
-                    const rs = await gitCmd(selectedProject.value.id, 'remote_list');
-                    remotes.value = Array.isArray(rs) ? rs : [];
-                } catch (_) {}
-                selectedBranch.value = projectStatus.value.branch || '';
+                    const [statusRes, logRes, graphRes, branchRes, remoteRes] = await Promise.allSettled([
+                        api(`/api/projects/${pid}/status`),
+                        gitCmd(pid, 'log', { limit: 30 }),
+                        gitCmd(pid, 'graph', { limit: 50, all: true }),
+                        gitCmd(pid, 'branch_list'),
+                        gitCmd(pid, 'remote_list'),
+                    ]);
+                    if (!selectedProject.value || selectedProject.value.id !== pid) return;
+                    if (statusRes.status === 'fulfilled') {
+                        projectStatus.value = statusRes.value;
+                        updateProjectStatus(pid, statusRes.value);
+                    }
+                    if (logRes.status === 'fulfilled') commitLog.value = Array.isArray(logRes.value) ? logRes.value : [];
+                    if (graphRes.status === 'fulfilled') graphData.value = Array.isArray(graphRes.value) ? graphRes.value : [];
+                    if (branchRes.status === 'fulfilled') branches.value = Array.isArray(branchRes.value) ? branchRes.value : [];
+                    if (remoteRes.status === 'fulfilled') remotes.value = Array.isArray(remoteRes.value) ? remoteRes.value : [];
+                    selectedBranch.value = projectStatus.value.branch || '';
+                } finally {
+                    isAutoRefreshing = false;
+                }
             }, 30000);
 
             // Refresh project list (dashboard status dots) every 60s
             setInterval(async () => {
+                if (document.hidden) return;
                 await loadProjects();
             }, 60000);
         });
@@ -374,24 +472,6 @@ const app = createApp({
         watch(navTab, (tab) => {
             if (tab === 'home' || tab === 'gitea_browse') fetchDashboardGiteaRepos();
         });
-
-        // ── API ──
-        async function api(url, options = {}) {
-            const resp = await fetch(url, { headers: { 'Content-Type': 'application/json' }, ...options });
-            const data = await resp.json();
-            if (!resp.ok) {
-                const errMsg = data.error
-                    || data.stderr?.substring(0, 200)
-                    || data.message
-                    || `Request failed (${resp.status})`;
-                throw new Error(errMsg);
-            }
-            return data;
-        }
-
-        async function gitCmd(projectId, cmd, args = {}) {
-            return await api(`/api/projects/${projectId}/git/${cmd}`, { method: 'POST', body: JSON.stringify(args) });
-        }
 
         // ── Load / Refresh ──
         async function loadProjects() {
@@ -485,6 +565,8 @@ const app = createApp({
 
             const patterns = [
                 // Push errors
+                { match: /(large files detected|exceeds.*file size limit|gh001)/i, hint: '📦 GitHub từ chối vì có FILE VƯỢT QUÁ 100 MB!\n👉 Cách fix: Cần gỡ file lớn (như file .apk, .zip >100MB) ra khỏi lịch sử commit. Tuyệt đối KHÔNG bấm Pull vì không phải lỗi do remote có commit mới.' },
+                { match: /(push declined due to repository rule violations|push protection|cannot contain secrets|secret-scanning|gh013)/i, hint: '🛡️ GitHub chặn đẩy (Push) vì phát hiện LỘ SECRET (API Key / Mật khẩu) trong commit!\n👉 Cách fix: Mở link unblock của GitHub hiển thị trong log để cho phép ("Allow secret"), hoặc xóa API key khỏi code/lịch sử commit.' },
                 { match: /failed to push some refs/i, hint: '⬆️ Cần kéo (Pull) trước khi đẩy (Push) do remote có commit mới.\n👉 Cách fix: Nhấn "Kéo về" (Pull) để đồng bộ, sau đó thử Push lại.' },
                 { match: /(couldn't find remote ref|src refspec.*does not match any)/i, hint: '🔍 Không tìm thấy nhánh trên remote.\n👉 Cách fix: Kiểm tra tên nhánh hoặc dùng "git push --all"' },
                 { match: /(permission denied|publickey)/i, hint: '🔑 Lỗi xác thực SSH key.\n👉 Cách fix: Kiểm tra SSH key đã được thêm vào GitHub/Gitea chưa.' },
@@ -578,20 +660,17 @@ const app = createApp({
             contextMenu.value = { visible: true, x: event.clientX, y: event.clientY, file };
         }
 
-        function openFileInExplorer(filePath) {
-            // Open the file in Windows Explorer
-            const fullPath = selectedProject.value.path + '\\' + filePath;
+        async function openFileInExplorer(filePath) {
+            if (!selectedProject.value || !filePath) return;
             try {
-                const { shell } = require('electron'); // won't work in browser
-            } catch(e) {}
-            // Fallback: use command
-            const cmd = `explorer /select,"${fullPath}"`;
-            fetch('/api/dialogs/run-command', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ command: cmd }),
-            }).catch(() => {});
-            toast('Đã mở: ' + fullPath, 'info');
+                const res = await api(`/api/projects/${selectedProject.value.id}/reveal-file`, {
+                    method: 'POST',
+                    body: JSON.stringify({ file: filePath }),
+                });
+                toast('Đã mở: ' + (res.path || filePath), 'info');
+            } catch (e) {
+                toast(e.message || 'Không thể mở Explorer', 'error');
+            }
         }
 
         async function checkoutCommit(hash) {
@@ -637,11 +716,15 @@ const app = createApp({
         }
 
         const selectedCommitDiff = ref([]);
+        const diffSourceCommit = ref(null);
         watch(selectedCommit, async (c) => {
             if (c && c.hash && selectedProject.value) {
                 try {
                     const data = await api(`/api/projects/${selectedProject.value.id}/diff-detail?commit=${c.full_hash || c.hash}`);
                     selectedCommitDiff.value = data || [];
+                    if (selectedCommitDiff.value.length > 0) {
+                        viewCommitFileDiff(selectedCommitDiff.value[0], c);
+                    }
                 } catch (e) {
                     selectedCommitDiff.value = [];
                 }
@@ -649,6 +732,58 @@ const app = createApp({
                 selectedCommitDiff.value = [];
             }
         });
+
+        function viewCommitFileDiff(fileDiffObj, commitObj = null) {
+            if (!fileDiffObj) return;
+            diffSourceCommit.value = commitObj || selectedCommit.value;
+            diffFile.value = fileDiffObj.file || '';
+            diffContent.value = '';
+            forceRenderLargeDiff.value = false;
+            parsedDiff.value = [fileDiffObj];
+        }
+
+        async function safeHardReset(hash) {
+            if (!hash || !selectedProject.value) return;
+            const shortHash = hash.slice(0, 7);
+            const hasDirty = projectStatus.value.files && projectStatus.value.files.length > 0;
+            const warn = hasDirty
+                ? `Lùi toàn bộ dự án về phiên bản ${shortHash}?\n\nCác thay đổi chưa commit hiện tại sẽ được TỰ ĐỘNG lưu vào Stash dự phòng trước khi Reset.`
+                : `Lùi toàn bộ dự án về phiên bản ${shortHash} (git reset --hard)?`;
+            if (!confirm(warn)) return;
+            try {
+                if (hasDirty) {
+                    await gitCmd(selectedProject.value.id, 'stash_push', {
+                        message: `Auto-backup before rollback to ${shortHash}`,
+                    });
+                }
+                const d = await gitCmd(selectedProject.value.id, 'reset', { mode: 'hard', target: hash });
+                if (d.success) {
+                    toast(hasDirty ? `Đã lưu Stash dự phòng & lùi về ${shortHash}` : `Đã lùi về phiên bản ${shortHash}`, 'success');
+                    await selectProject(selectedProject.value);
+                } else {
+                    toast(d.error || 'Reset thất bại', 'error');
+                }
+            } catch (e) {
+                toast(e.message, 'error');
+            }
+        }
+
+        async function revertCommit(hash) {
+            if (!hash || !selectedProject.value) return;
+            const shortHash = hash.slice(0, 7);
+            if (!confirm(`Tạo commit mới hoàn tác (revert) các thay đổi của ${shortHash}? (An toàn, không mất lịch sử)`)) return;
+            try {
+                const d = await gitCmd(selectedProject.value.id, 'custom', { command: `revert --no-edit ${hash}` });
+                if (d.success) {
+                    toast(`Đã revert commit ${shortHash}`, 'success');
+                    await selectProject(selectedProject.value);
+                } else {
+                    toast(d.error || 'Revert thất bại (có thể do xung đột)', 'error');
+                }
+            } catch (e) {
+                toast(e.message, 'error');
+            }
+        }
 
         // ── Reset / Restore ──
         async function resetToCommit(hash, mode) {
@@ -740,7 +875,9 @@ const app = createApp({
         }
 
         // ── Select Project ──
+        let selectSeq = 0;
         async function selectProject(proj) {
+            const seq = ++selectSeq;
             selectedProject.value = proj;
             navTab.value = 'home';
             showCommitPanel.value = false; showBranchPanel.value = false;
@@ -748,18 +885,57 @@ const app = createApp({
             commitResult.value = null; branchResult.value = null; syncResult.value = null; syncing.value = null;
             viewingFile.value = ''; fileContent.value = ''; fileTree.value = [];
 
-            projectStatus.value = { branch: '?', files: [], ahead: 0, behind: 0, has_conflict: false };
+            projectStatus.value = { branch: proj.status_summary?.branch || '...', files: [], ahead: 0, behind: 0, has_conflict: false };
+            selectedBranch.value = projectStatus.value.branch || '';
             commitLog.value = []; branches.value = []; remotes.value = [];
 
-            try { const status = await api(`/api/projects/${proj.id}/status`); projectStatus.value = status; updateProjectStatus(proj.id, status); } catch (e) {}
-            try { const log = await gitCmd(proj.id, 'log', { limit: 30 }); commitLog.value = Array.isArray(log) ? log : []; } catch (e) {}
-            try { const g = await gitCmd(proj.id, 'graph', { limit: 50, all: true }); graphData.value = Array.isArray(g) ? g : []; } catch (e) { graphData.value = []; }
-            // Fetch remote refs so remote branches appear
-            try { await gitCmd(proj.id, 'fetch'); } catch (e) {}
-            try { const bs = await gitCmd(proj.id, 'branch_list'); branches.value = Array.isArray(bs) ? bs : []; } catch (e) {}
-            try { const rs = await gitCmd(proj.id, 'remote_list'); remotes.value = Array.isArray(rs) ? rs : []; } catch (e) {}
-            loadFileTree();
-            selectedBranch.value = projectStatus.value.branch || '';
+            // Run status, log, graph, branches, remotes, and file tree in parallel and apply each as soon as it resolves
+            await Promise.allSettled([
+                api(`/api/projects/${proj.id}/status`).then(status => {
+                    if (seq !== selectSeq) return;
+                    projectStatus.value = status;
+                    selectedBranch.value = status.branch || '';
+                    updateProjectStatus(proj.id, status);
+                }),
+                gitCmd(proj.id, 'log', { limit: 30 }).then(log => {
+                    if (seq !== selectSeq) return;
+                    commitLog.value = Array.isArray(log) ? log : [];
+                }),
+                gitCmd(proj.id, 'graph', { limit: 50, all: true }).then(g => {
+                    if (seq !== selectSeq) return;
+                    graphData.value = Array.isArray(g) ? g : [];
+                }).catch(() => { if (seq === selectSeq) graphData.value = []; }),
+                gitCmd(proj.id, 'branch_list').then(bs => {
+                    if (seq !== selectSeq) return;
+                    branches.value = Array.isArray(bs) ? bs : [];
+                }),
+                gitCmd(proj.id, 'remote_list').then(rs => {
+                    if (seq !== selectSeq) return;
+                    remotes.value = Array.isArray(rs) ? rs : [];
+                }),
+                loadFileTree(),
+            ]);
+            if (seq !== selectSeq) return;
+
+            // Restore OTA config for this project
+            if (proj.ota_public_repo_url) {
+                otaPublicRepoUrl.value = proj.ota_public_repo_url;
+            } else {
+                otaPublicRepoUrl.value = '';
+            }
+            if (proj.ota_apk_path) otaApkPath.value = proj.ota_apk_path;
+            if (proj.ota_bin_path) otaBinPath.value = proj.ota_bin_path;
+            if (proj.ota_oled_bin_path) otaOledBinPath.value = proj.ota_oled_bin_path;
+            if (proj.ota_extra_files && Array.isArray(proj.ota_extra_files) && proj.ota_extra_files.length > 0) {
+                otaExtraFiles.value = JSON.parse(JSON.stringify(proj.ota_extra_files));
+            } else {
+                const localSaved = localStorage.getItem(`gsm_ota_extra_${proj.id}`);
+                if (localSaved) {
+                    try { otaExtraFiles.value = JSON.parse(localSaved); } catch (_) { otaExtraFiles.value = []; }
+                } else {
+                    otaExtraFiles.value = [];
+                }
+            }
         }
 
         function updateProjectStatus(id, status) {
@@ -794,7 +970,13 @@ const app = createApp({
             fileTreeLoading.value = true;
             try {
                 const tree = await gitCmd(selectedProject.value.id, 'tree');
-                fileTree.value = Array.isArray(tree) ? tree : [];
+                const items = Array.isArray(tree) ? tree : [];
+                if (items.length > 250) {
+                    collapsedDirs.value = new Set(items.filter(i => i.type === 'dir').map(i => i.path));
+                } else {
+                    collapsedDirs.value = new Set();
+                }
+                fileTree.value = items;
             } catch (e) { fileTree.value = []; }
             finally { fileTreeLoading.value = false; }
         }
@@ -844,19 +1026,28 @@ const app = createApp({
 
         const visibleFileTree = computed(() => {
             if (!fileTree.value || !fileTree.value.length) return [];
-            let items = fileTree.value;
+            const items = fileTree.value;
+            const MAX_ITEMS = 500;
             if (treeSearchQuery.value.trim()) {
                 const q = treeSearchQuery.value.toLowerCase().trim();
-                return items.filter(item => item.path.toLowerCase().includes(q));
-            }
-            return items.filter(item => {
-                const parts = item.path.split('/');
-                for (let i = 1; i < parts.length; i++) {
-                    const parent = parts.slice(0, i).join('/');
-                    if (collapsedDirs.value.has(parent)) return false;
+                const out = [];
+                for (let i = 0; i < items.length && out.length < MAX_ITEMS; i++) {
+                    if (items[i].path.toLowerCase().includes(q)) out.push(items[i]);
                 }
-                return true;
-            });
+                return out;
+            }
+            const out = [];
+            for (let i = 0; i < items.length && out.length < MAX_ITEMS; i++) {
+                const item = items[i];
+                const parts = item.path.split('/');
+                let hidden = false;
+                for (let j = 1; j < parts.length; j++) {
+                    const parent = parts.slice(0, j).join('/');
+                    if (collapsedDirs.value.has(parent)) { hidden = true; break; }
+                }
+                if (!hidden) out.push(item);
+            }
+            return out;
         });
 
         function onTreeItemClick(item) {
@@ -928,12 +1119,19 @@ const app = createApp({
         }
 
         // ── Gitea ──
+        const giteaOffline = ref(false);
         async function fetchDashboardGiteaRepos() {
             if (!settings.value.gitea_server_url) return;
             giteaLoading.value = true;
-            try { const data = await api('/api/gitea/repos'); giteaRepos.value = data.repos || []; }
-            catch (e) { /* ignore */ }
-            finally { giteaLoading.value = false; }
+            giteaOffline.value = false;
+            try {
+                const data = await api('/api/gitea/repos');
+                giteaRepos.value = data.repos || [];
+            } catch (e) {
+                if (e.data && e.data.offline) giteaOffline.value = true;
+            } finally {
+                giteaLoading.value = false;
+            }
         }
 
         async function cloneGiteaRepo(repo) {
@@ -959,13 +1157,16 @@ const app = createApp({
         }
 
         // ── GitHub ──
+        const githubOffline = ref(false);
         async function fetchDashboardGithubRepos() {
             githubLoading.value = true;
             githubError.value = '';
+            githubOffline.value = false;
             try {
                 const data = await api('/api/github/repos');
                 githubRepos.value = data.repos || [];
             } catch (e) {
+                if (e.data && e.data.offline) githubOffline.value = true;
                 githubError.value = e.message;
             } finally {
                 githubLoading.value = false;
@@ -1098,10 +1299,22 @@ const app = createApp({
             try { const s = await api(`/api/projects/${selectedProject.value.id}/status`); projectStatus.value = s; updateProjectStatus(selectedProject.value.id, s); } catch (e) { projectStatus.value = { branch: '?', files: [], ahead: 0, behind: 0, has_conflict: false }; }
         }
         const parsedDiff = ref([]);
+        const diffViewMode = ref('unified');
+        const forceRenderLargeDiff = ref(false);
+        const activeDiffObj = computed(() => (parsedDiff.value && parsedDiff.value.length ? parsedDiff.value[0] : null));
+        const diffLineCount = computed(() => countDiffLines(activeDiffObj.value));
+        const isDiffGuarded = computed(() => isLargeOrBinaryDiff(activeDiffObj.value, forceRenderLargeDiff.value));
+        const splitDiffRows = computed(() => (activeDiffObj.value ? buildSplitRows(activeDiffObj.value.hunks) : []));
+        function forceShowLargeDiff() {
+            forceRenderLargeDiff.value = true;
+        }
+
         async function viewDiff(fp) {
+            diffSourceCommit.value = null;
             diffFile.value = fp;
             diffContent.value = '';
             parsedDiff.value = [];
+            forceRenderLargeDiff.value = false;
             viewingFile.value = '';
             try {
                 const data = await api(`/api/projects/${selectedProject.value.id}/diff-detail?file=${encodeURIComponent(fp)}`);
@@ -1156,6 +1369,7 @@ const app = createApp({
 
         // ── Commit ──
         async function executeCommit() {
+            if (committing.value) return;
             if (!commitMessage.value.trim()) {
                 toast('Vui lòng nhập thông điệp commit!', 'error');
                 return;
@@ -1177,6 +1391,7 @@ const app = createApp({
                 }
             }
             commitResult.value = null;
+            committing.value = true;
             try {
                 let msg = commitMessage.value.trim();
                 if (commitDescription.value.trim()) msg += '\n\n' + commitDescription.value.trim();
@@ -1204,6 +1419,7 @@ const app = createApp({
                     toast('Commit thất bại', 'error');
                 }
             } catch (e) { commitResult.value = { success: false, message: e.message }; }
+            finally { committing.value = false; }
         }
 
         // ── Branch ──
@@ -1533,10 +1749,15 @@ const app = createApp({
             finally { creatingRemote.value = null; }
         }
 
+        function sanitizeRepoName(name) {
+            if (!name) return '';
+            return name.trim().replace(/[^\w.-]+/g, '-').replace(/-+/g, '-').replace(/^[-.]+|[-.]+$/g, '');
+        }
+
         function openCreateRemoteModal(platform = 'github') {
             if (!selectedProject.value) return;
             createRemotePlatform.value = platform;
-            createRemoteName.value = selectedProject.value.name || '';
+            createRemoteName.value = sanitizeRepoName(selectedProject.value.name || '');
             createRemoteDesc.value = selectedProject.value.description || selectedProject.value.name || '';
             createRemotePrivate.value = false;
             createRemotePushNow.value = true;
@@ -1546,9 +1767,9 @@ const app = createApp({
 
         async function submitCreateRemote() {
             if (!selectedProject.value) return;
-            const name = createRemoteName.value.trim();
+            const name = sanitizeRepoName(createRemoteName.value);
             if (!name) {
-                toast('Vui lòng nhập tên repository', 'error');
+                toast('Vui lòng nhập tên repository hợp lệ (chữ, số, gạch ngang)', 'error');
                 return;
             }
             creatingRemoteLoading.value = true;
@@ -1638,13 +1859,110 @@ const app = createApp({
             try { const d = await api('/api/projects', { method: 'POST', body: JSON.stringify(f) }); if (d.lines) createProgress.value = d.lines.join('\n'); toast('Tạo OK', 'success'); await loadProjects(); closeAddModal(); navTab.value = 'home'; } catch (e) { createProgress.value = e.message; toast(e.message, 'error'); } finally { creating.value = false; }
         }
 
-        // ── Settings ──
-        function openSettings() { showAddModal.value = false; showSettingsModal.value = true; tokenResults.value = { github: null, gitea: null, password: null }; }
+        // ── Settings & Git Author ──
+        async function loadGitAuthor() {
+            try {
+                const pPath = selectedProject.value ? (selectedProject.value.path || '') : '';
+                const url = pPath ? `/api/git/author?project_path=${encodeURIComponent(pPath)}` : '/api/git/author';
+                const d = await api(url);
+                if (d) {
+                    if (d.author) {
+                        gitAuthor.value = d.author;
+                        if (!authorForm.value.name) authorForm.value.name = d.author.name || '';
+                        if (!authorForm.value.email) authorForm.value.email = d.author.email || '';
+                    }
+                    if (Array.isArray(d.saved_authors)) {
+                        savedAuthors.value = d.saved_authors;
+                    }
+                    if (Array.isArray(d.suggestions)) {
+                        authorSuggestions.value = d.suggestions;
+                    }
+                }
+            } catch (e) {
+                console.error('Lỗi khi tải thông tin Git Author:', e);
+            }
+        }
+
+        function onSelectSavedAuthor() {
+            const idx = selectedAuthorIndex.value;
+            if (idx >= 0 && savedAuthors.value[idx]) {
+                const a = savedAuthors.value[idx];
+                authorForm.value.name = a.name;
+                authorForm.value.email = a.email;
+            }
+        }
+
+        async function deleteSelectedSavedAuthor() {
+            const idx = selectedAuthorIndex.value;
+            if (idx < 0 || !savedAuthors.value[idx]) return;
+            const a = savedAuthors.value[idx];
+            if (!confirm(`Xoá tác giả "${a.name} <${a.email}>" khỏi danh sách đã lưu?`)) return;
+            try {
+                const d = await api('/api/git/saved-authors', {
+                    method: 'DELETE',
+                    body: JSON.stringify({ email: a.email })
+                });
+                if (d && d.saved_authors) savedAuthors.value = d.saved_authors;
+                selectedAuthorIndex.value = -1;
+                toast('Đã xoá tác giả khỏi danh sách', 'success');
+            } catch (e) {
+                toast(e.message || 'Lỗi khi xoá tác giả', 'error');
+            }
+        }
+
+        function pickSuggestion(sug) {
+            if (!sug) return;
+            authorForm.value.name = sug.name || '';
+            authorForm.value.email = sug.email || '';
+            selectedAuthorIndex.value = -1;
+        }
+
+        async function applyGitAuthor() {
+            const name = authorForm.value.name.trim();
+            const email = authorForm.value.email.trim();
+            if (!name || !email) {
+                toast('Vui lòng nhập tên và email tác giả', 'error');
+                return;
+            }
+            savingAuthor.value = true;
+            try {
+                const pPath = selectedProject.value ? (selectedProject.value.path || '') : '';
+                const payload = {
+                    name,
+                    email,
+                    scope: authorScope.value,
+                    project_path: pPath,
+                    save_profile: authorForm.value.save_to_list
+                };
+                const res = await api('/api/git/author', {
+                    method: 'POST',
+                    body: JSON.stringify(payload)
+                });
+                if (res.author) gitAuthor.value = res.author;
+                if (res.saved_authors) savedAuthors.value = res.saved_authors;
+                toast(res.message || 'Đã áp dụng thông tin tác giả Git', 'success');
+            } catch (e) {
+                toast(e.message || 'Lỗi khi lưu thông tin tác giả', 'error');
+            } finally {
+                savingAuthor.value = false;
+            }
+        }
+
+        function openSettings() {
+            showAddModal.value = false;
+            showSettingsModal.value = true;
+            tokenResults.value = { github: null, gitea: null, password: null };
+            if (!selectedProject.value) authorScope.value = 'global';
+            loadSettings();
+            loadGitAuthor();
+        }
         function openSettingsTab(tab = 'services') {
             openSettings();
             settingsTab.value = tab;
         }
-        function closeSettings() { showSettingsModal.value = false; }
+        function closeSettings() {
+            showSettingsModal.value = false;
+        }
         async function checkToken(platform) {
             const token = platform === 'github' ? formSettings.value.github_token : formSettings.value.gitea_token;
             if (!token) return;
@@ -1673,15 +1991,16 @@ const app = createApp({
             try { const r = await api('/api/dialogs/select-folder', { method: 'POST' }); const d = r.path; if (!d || r.cancelled) return; if (form === 'clone') cloneForm.value.targetDir = d; else if (form === 'create') createForm.value.targetDir = d; else if (form === 'gitea') giteaImport.value.targetDir = d; }
             catch (e) { const d = prompt('Đường dẫn:'); if (d) { if (form === 'clone') cloneForm.value.targetDir = d; else if (form === 'create') createForm.value.targetDir = d; } }
         }
-        function browseFile() { const f = prompt('Đường dẫn fork.exe:'); if (f) formSettings.value.fork_path = f; }
-
-        // ── Toast ──
-        function toast(message, type = 'info') {
-            const c = document.getElementById('toast-container');
-            const el = document.createElement('div');
-            el.className = `toast ${type}`; el.textContent = message;
-            c.appendChild(el);
-            setTimeout(() => { el.style.opacity = '0'; el.style.transform = 'translateX(100%)'; el.style.transition = 'all 0.3s ease'; setTimeout(() => el.remove(), 300); }, 3500);
+        async function browseFile() {
+            try {
+                const r = await api('/api/browse-file', { method: 'POST', body: JSON.stringify({ type: 'all' }) });
+                if (r && r.file_path) {
+                    formSettings.value.fork_path = r.file_path;
+                    return;
+                }
+            } catch (e) {}
+            const f = prompt('Đường dẫn fork.exe:', formSettings.value.fork_path || '');
+            if (f) formSettings.value.fork_path = f;
         }
 
         // ── OTA Release State ──
@@ -1696,17 +2015,62 @@ const app = createApp({
         const otaChangelog = ref('');
         const otaLoading = ref(false);
         const otaDetecting = ref(false);
+        const hasWazeOta = ref(false);
+        const wazeOtaBuildId = ref(0);
+        const wazeOtaApkPath = ref('');
+        const wazeBuildBeforeRelease = ref(true);
+        const wazeOtaLoading = ref(false);
         const otaResult = ref(null);
         const otaAutoBuildApk = ref(true);
         const otaSyncNas = ref(true);
         const copiedTarget = ref('');
 
+        async function saveOtaCustomConfig(silent = true) {
+            if (!selectedProject.value) return;
+            try {
+                const cleanExtraFiles = otaExtraFiles.value
+                    .filter(item => item && (item.path || item.label))
+                    .map(item => ({ label: (item.label || '').trim(), path: (item.path || '').trim() }));
+                const payload = {
+                    ota_extra_files: cleanExtraFiles,
+                    ota_apk_path: otaApkPath.value || '',
+                    ota_bin_path: otaBinPath.value || '',
+                    ota_oled_bin_path: otaOledBinPath.value || '',
+                    ota_public_repo_url: otaPublicRepoUrl.value || ''
+                };
+                try {
+                    localStorage.setItem(`gsm_ota_extra_${selectedProject.value.id}`, JSON.stringify(cleanExtraFiles));
+                    localStorage.setItem(`gsm_ota_config_${selectedProject.value.id}`, JSON.stringify(payload));
+                } catch (_) {}
+
+                selectedProject.value.ota_extra_files = cleanExtraFiles;
+                selectedProject.value.ota_apk_path = payload.ota_apk_path;
+                selectedProject.value.ota_bin_path = payload.ota_bin_path;
+                selectedProject.value.ota_oled_bin_path = payload.ota_oled_bin_path;
+                selectedProject.value.ota_public_repo_url = payload.ota_public_repo_url;
+
+                const resp = await fetch(`/api/projects/${selectedProject.value.id}/ota-config`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                const data = await resp.json();
+                if (data.success && !silent) {
+                    toast('💾 Đã lưu cấu hình danh sách file phát hành!', 'success');
+                }
+            } catch (e) {
+                if (!silent) toast('Lỗi lưu cấu hình: ' + e.message, 'error');
+            }
+        }
+
         function addExtraOtaFile() {
             otaExtraFiles.value.push({ label: '', path: '' });
+            saveOtaCustomConfig(true);
         }
 
         function removeExtraOtaFile(index) {
             otaExtraFiles.value.splice(index, 1);
+            saveOtaCustomConfig(true);
         }
 
         async function browseExtraOtaFile(index) {
@@ -1723,6 +2087,7 @@ const app = createApp({
                         const base = data.file_path.replace(/\\/g, '/').split('/').pop();
                         otaExtraFiles.value[index].label = base;
                     }
+                    saveOtaCustomConfig(true);
                 }
             } catch (e) {
                 toast('Lỗi duyệt file: ' + e.message, 'error');
@@ -1739,12 +2104,34 @@ const app = createApp({
                 const resp = await fetch(`/api/projects/${selectedProject.value.id}/ota-detect`);
                 const data = await resp.json();
                 if (data.apk_path) otaApkPath.value = data.apk_path;
+                else if (data.saved_apk_path) otaApkPath.value = data.saved_apk_path;
+
                 if (data.bin_path) otaBinPath.value = data.bin_path;
+                else if (data.saved_bin_path) otaBinPath.value = data.saved_bin_path;
+
                 if (data.oled_bin_path) otaOledBinPath.value = data.oled_bin_path;
+                else if (data.saved_oled_bin_path) otaOledBinPath.value = data.saved_oled_bin_path;
+
+                if (data.saved_public_repo_url && !otaPublicRepoUrl.value) {
+                    otaPublicRepoUrl.value = data.saved_public_repo_url;
+                }
+
+                if (Array.isArray(data.saved_extra_files) && data.saved_extra_files.length > 0) {
+                    otaExtraFiles.value = JSON.parse(JSON.stringify(data.saved_extra_files));
+                } else {
+                    const localSaved = localStorage.getItem(`gsm_ota_extra_${selectedProject.value.id}`);
+                    if (localSaved) {
+                        try { otaExtraFiles.value = JSON.parse(localSaved); } catch (_) {}
+                    }
+                }
+
                 if (data.suggested_tag) otaReleaseTag.value = data.suggested_tag;
                 if (data.suggested_app_code) otaAppVerCode.value = data.suggested_app_code;
                 if (data.suggested_fw_code) otaFwVerCode.value = data.suggested_fw_code;
                 if (data.changelog) otaChangelog.value = data.changelog;
+                hasWazeOta.value = Boolean(data.has_waze_ota);
+                wazeOtaBuildId.value = data.waze_ota_build_id || 0;
+                wazeOtaApkPath.value = data.waze_apk_path || '';
                 toast('🔍 Đã tự động phát hiện các file build!', 'success');
             } catch (e) {
                 console.warn('OTA detect error:', e);
@@ -1765,6 +2152,7 @@ const app = createApp({
                     if (type === 'apk') otaApkPath.value = data.file_path;
                     if (type === 'bin') otaBinPath.value = data.file_path;
                     if (type === 'oled_bin') otaOledBinPath.value = data.file_path;
+                    saveOtaCustomConfig(true);
                 }
             } catch (e) {
                 toast('Lỗi duyệt file: ' + e.message, 'error');
@@ -1813,6 +2201,38 @@ const app = createApp({
                 otaResult.value = { success: false, error: e.message };
             } finally {
                 otaLoading.value = false;
+            }
+        }
+
+        async function submitWazeOtaRelease() {
+            if (!selectedProject.value) return;
+            wazeOtaLoading.value = true;
+            otaResult.value = null;
+            try {
+                const resp = await fetch(`/api/projects/${selectedProject.value.id}/waze-ota-release`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        build_waze: wazeBuildBeforeRelease.value,
+                        changelog: otaChangelog.value,
+                        ota_public_repo_url: otaPublicRepoUrl.value.trim(),
+                        public_repo_url: otaPublicRepoUrl.value.trim()
+                    })
+                });
+                const data = await resp.json();
+                if (resp.ok && data.success) {
+                    otaResult.value = { success: true, logs: data.logs };
+                    if (data.ota_build_id) wazeOtaBuildId.value = data.ota_build_id;
+                    toast(`🚀 Đã phát hành TYMAP Waze OTA (${data.tag_name}) thành công!`, 'success');
+                    refreshStatus();
+                } else {
+                    otaResult.value = { success: false, error: data.error || 'Lỗi phát hành TYMAP Waze OTA' };
+                    toast(data.error || 'Lỗi phát hành TYMAP Waze OTA', 'error');
+                }
+            } catch (e) {
+                otaResult.value = { success: false, error: e.message };
+            } finally {
+                wazeOtaLoading.value = false;
             }
         }
 
@@ -2195,8 +2615,63 @@ QUY TẮC THIẾT KẾ:
 Hãy viết mã nguồn chi tiết, đầy đủ, chia thành các file rõ ràng, có chú thích tiếng Việt và hướng dẫn tích hợp vào dự án.`;
         });
 
+        // ── Command Palette (Ctrl+K) ──
+        const commandPaletteOpen = ref(false);
+        const commandPaletteQuery = ref('');
+        const commandPaletteIndex = ref(0);
+        const filteredPaletteItems = computed(() => {
+            const all = buildPaletteItems({
+                projects: projects.value,
+                branches: branches.value,
+                selectedProject: selectedProject.value,
+                isGitRepo: isGitRepo.value,
+                theme: theme.value,
+            });
+            const q = commandPaletteQuery.value.trim().toLowerCase();
+            if (!q) return all.slice(0, 14);
+            return all.filter(it => it.title.toLowerCase().includes(q) || (it.meta || '').toLowerCase().includes(q)).slice(0, 14);
+        });
+        function openCommandPalette() {
+            commandPaletteQuery.value = '';
+            commandPaletteIndex.value = 0;
+            commandPaletteOpen.value = true;
+            setTimeout(() => {
+                const el = document.getElementById('command-palette-input');
+                if (el) el.focus();
+            }, 30);
+        }
+        function closeCommandPalette() {
+            commandPaletteOpen.value = false;
+        }
+        async function executePaletteItem(item) {
+            if (!item) return;
+            closeCommandPalette();
+            if (item.action === 'goHome') goHome();
+            else if (item.action === 'nav') { navTab.value = item.target; selectedProject.value = null; if (item.target === 'gitea_browse') fetchDashboardGiteaRepos(); if (item.target === 'github_browse') fetchDashboardGithubRepos(); }
+            else if (item.action === 'toggleTheme') toggleTheme();
+            else if (item.action === 'openSettings') openSettings();
+            else if (item.action === 'tab') projectMainTab.value = item.target;
+            else if (item.action === 'git') {
+                if (item.target === 'fetch') await executeFetch();
+                else if (item.target === 'pull') await executePull();
+                else if (item.target === 'push') await executePush();
+            }
+            else if (item.action === 'stageAll') await stageAll();
+            else if (item.action === 'switchBranch') await switchBranch(item.target);
+            else if (item.action === 'selectProject') await selectProject(item.target);
+        }
+
         // ── Return ──
         return {
+            theme, toggleTheme, icon,
+            sidebarCollapsed, toggleSidebar,
+            workspaceLayout, toggleLayoutOption, applyLayoutPreset, resetWorkspaceLayout,
+            startResizeChangesPane, startResizeGraphPane,
+            diffSourceCommit, viewCommitFileDiff, safeHardReset, revertCommit,
+            commandPaletteOpen, commandPaletteQuery, commandPaletteIndex, filteredPaletteItems,
+            openCommandPalette, closeCommandPalette, executePaletteItem,
+            giteaOffline, githubOffline,
+            diffViewMode, forceRenderLargeDiff, diffLineCount, isDiffGuarded, splitDiffRows, forceShowLargeDiff,
             navTab, goHome,
             projects, filteredProjects, selectedProject, searchQuery, selectedBranch,
             projectStatus, commitLog, branches, remotes, remoteMap,
@@ -2207,7 +2682,7 @@ Hãy viết mã nguồn chi tiết, đầy đủ, chia thành các file rõ ràn
             dragOverPath, onTreeDragStart, onTreeDragOver, onTreeDragLeave, onTreeDrop,
             showCommitPanel, showBranchPanel,
             projectMainTab, branchSearchQuery, branchCreateFrom, localBranches, remoteBranches, currentBranchObj,
-            commitMessage, commitDescription, commitResult, stagedCount, autoPushAfterCommit, stagingProgress,
+            commitMessage, commitDescription, commitResult, committing, stagedCount, autoPushAfterCommit, stagingProgress,
             newBranchName, branchResult, mergeSourceBranch, merging, mergeBranchInto, executeMerge,
             newRemoteName, newRemoteUrl, creatingRemote,
             initGitLoading, initResult, isGitRepo, gitConnectionClass,
@@ -2215,8 +2690,9 @@ Hãy viết mã nguồn chi tiết, đầy đủ, chia thành các file rõ ràn
             releaseTargetGithub, releaseTargetGitea, standardReleaseLoading, toggleProjectOta,
             fetchReleases, createRelease, deleteRelease, pushReleaseTag,
             otaReleaseTag, otaAppVerCode, otaFwVerCode, otaApkPath, otaBinPath, otaOledBinPath, otaExtraFiles, otaChangelog, otaLoading, otaDetecting, otaResult,
-            addExtraOtaFile, removeExtraOtaFile, browseExtraOtaFile,
-            browseOtaFile, submitOtaRelease, autoDetectOtaAssets,
+            hasWazeOta, wazeOtaBuildId, wazeOtaApkPath, wazeBuildBeforeRelease, wazeOtaLoading,
+            addExtraOtaFile, removeExtraOtaFile, browseExtraOtaFile, saveOtaCustomConfig,
+            browseOtaFile, submitOtaRelease, submitWazeOtaRelease, autoDetectOtaAssets,
             otaAutoBuildApk, otaSyncNas, copiedTarget, otaPublicRepoUrl,
             otaSubTab, otaInitLoading, initOtaProjectTemplate, copyOtaSnippet,
             otaVersionJsonSample, otaEsp32WifiCode, otaEsp32BleCode, otaAndroidCode, otaAiPrompt,
@@ -2246,6 +2722,10 @@ Hãy viết mã nguồn chi tiết, đầy đủ, chia thành các file rõ ràn
             submitClone, submitCreate,
             openGiteaTab, fetchGiteaRepos, importGiteaRepo, cloneGiteaRepo, fetchDashboardGiteaRepos,
             initGitRepo,
+            // Settings & Git Author
+            settingsTab, gitAuthor, savedAuthors, authorSuggestions, selectedAuthorIndex,
+            authorScope, authorForm, savingAuthor,
+            loadGitAuthor, applyGitAuthor, onSelectSavedAuthor, deleteSelectedSavedAuthor, pickSuggestion,
             openSettings, openSettingsTab, closeSettings, checkToken, checkGiteaPassword, saveSettings,
             openAddModal, closeAddModal, browseDir, browseFile,
             toast,

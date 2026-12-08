@@ -1,5 +1,16 @@
+import threading
 import requests
 from typing import Optional, Any
+
+_net_state = threading.local()
+
+
+def _set_last_network_error(err: Optional[str]) -> None:
+    _net_state.last_error = err
+
+
+def get_last_network_error() -> Optional[str]:
+    return getattr(_net_state, "last_error", None)
 
 
 def check_github_token(token: str) -> Optional[dict]:
@@ -50,11 +61,15 @@ def check_gitea_password(server_url: str, username: str, password: str) -> Optio
 
 
 def create_github_repo(token: str, name: str, description: str = "", private: bool = False, auto_init: bool = True) -> Optional[str]:
+    import re
+    clean_name = re.sub(r"[^\w.-]+", "-", name.strip()).strip("-.")
+    if not clean_name:
+        clean_name = "repo"
     try:
         resp = requests.post(
             "https://api.github.com/user/repos",
             headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github.v3+json"},
-            json={"name": name, "description": description, "private": private, "auto_init": auto_init},
+            json={"name": clean_name, "description": description, "private": private, "auto_init": auto_init},
             timeout=15,
         )
         if resp.status_code in (200, 201):
@@ -72,7 +87,7 @@ def create_github_repo(token: str, name: str, description: str = "", private: bo
                     username = user_res.json().get("login")
                     if username:
                         repo_res = requests.get(
-                            f"https://api.github.com/repos/{username}/{name}",
+                            f"https://api.github.com/repos/{username}/{clean_name}",
                             headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github.v3+json"},
                             timeout=10,
                         )
@@ -86,12 +101,16 @@ def create_github_repo(token: str, name: str, description: str = "", private: bo
 
 
 def create_gitea_repo(token: str, server_url: str, name: str, description: str = "", private: bool = False, auto_init: bool = True) -> Optional[str]:
+    import re
+    clean_name = re.sub(r"[^\w.-]+", "-", name.strip()).strip("-.")
+    if not clean_name:
+        clean_name = "repo"
     server_url = server_url.rstrip("/")
     try:
         resp = requests.post(
             f"{server_url}/api/v1/user/repos",
             headers={"Authorization": f"token {token}"},
-            json={"name": name, "description": description, "private": private, "auto_init": auto_init},
+            json={"name": clean_name, "description": description, "private": private, "auto_init": auto_init},
             timeout=15,
         )
         if resp.status_code in (200, 201):
@@ -106,10 +125,10 @@ def create_gitea_repo(token: str, server_url: str, name: str, description: str =
                     timeout=10,
                 )
                 if user_res.status_code == 200:
-                    username = user_res.json().get("username")
+                    username = user_res.json().get("username") or user_res.json().get("login")
                     if username:
                         repo_res = requests.get(
-                            f"{server_url}/api/v1/repos/{username}/{name}",
+                            f"{server_url}/api/v1/repos/{username}/{clean_name}",
                             headers={"Authorization": f"token {token}"},
                             timeout=10,
                         )
@@ -123,13 +142,14 @@ def create_gitea_repo(token: str, server_url: str, name: str, description: str =
 
 
 def list_gitea_repos(token: str, server_url: str) -> list[dict]:
+    _set_last_network_error(None)
     server_url = server_url.rstrip("/")
     try:
         resp = requests.get(
             f"{server_url}/api/v1/user/repos",
             headers={"Authorization": f"token {token}"},
             params={"limit": 100},
-            timeout=15,
+            timeout=5,
         )
         if resp.status_code == 200:
             repos = resp.json()
@@ -138,18 +158,20 @@ def list_gitea_repos(token: str, server_url: str) -> list[dict]:
                      "ssh_url": r.get("ssh_url"), "private": r.get("private", False),
                      "default_branch": r.get("default_branch", "main"), "updated_at": r.get("updated_at")} for r in repos]
         return []
-    except requests.RequestException:
+    except requests.RequestException as e:
+        _set_last_network_error(str(e))
         return []
 
 
 def list_gitea_repos_basic_auth(server_url: str, username: str, password: str) -> list[dict]:
+    _set_last_network_error(None)
     server_url = server_url.rstrip("/")
     try:
         resp = requests.get(
             f"{server_url}/api/v1/user/repos",
             auth=(username, password),
             params={"limit": 100},
-            timeout=15,
+            timeout=5,
         )
         if resp.status_code == 200:
             repos = resp.json()
@@ -158,17 +180,19 @@ def list_gitea_repos_basic_auth(server_url: str, username: str, password: str) -
                      "ssh_url": r.get("ssh_url"), "private": r.get("private", False),
                      "default_branch": r.get("default_branch", "main"), "updated_at": r.get("updated_at")} for r in repos]
         return []
-    except requests.RequestException:
+    except requests.RequestException as e:
+        _set_last_network_error(str(e))
         return []
 
 
 def list_github_repos(token: str) -> list[dict]:
+    _set_last_network_error(None)
     try:
         resp = requests.get(
             "https://api.github.com/user/repos",
             headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github.v3+json"},
             params={"per_page": 100, "sort": "updated"},
-            timeout=15,
+            timeout=5,
         )
         if resp.status_code == 200:
             repos = resp.json()
@@ -177,7 +201,8 @@ def list_github_repos(token: str) -> list[dict]:
                      "ssh_url": r.get("ssh_url"), "private": r.get("private", False),
                      "default_branch": r.get("default_branch", "main"), "updated_at": r.get("updated_at")} for r in repos]
         return []
-    except requests.RequestException:
+    except requests.RequestException as e:
+        _set_last_network_error(str(e))
         return []
 
 
@@ -364,4 +389,68 @@ def parse_github_repo_url(url: str) -> tuple[str, str]:
     if len(parts) >= 2:
         return parts[-2], parts[-1]
     return "", ""
+
+
+def upload_or_update_github_file(
+    token: str,
+    owner: str,
+    repo: str,
+    path_in_repo: str,
+    local_file_path: str,
+    commit_message: str = "docs: update web index.html",
+    branch: Optional[str] = None
+) -> tuple[bool, Optional[str]]:
+    """
+    Tải lên hoặc cập nhật một file lên GitHub repository qua GitHub Contents API.
+    Tự động kiểm tra SHA để cập nhật đè (update) nếu file đã tồn tại.
+    """
+    import base64
+    import os
+    if not os.path.exists(local_file_path):
+        return False, f"File cục bộ không tồn tại: {local_file_path}"
+
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github.v3+json"
+    }
+    clean_path = path_in_repo.lstrip("/")
+    api_url = f"https://api.github.com/repos/{owner}/{repo}/contents/{clean_path}"
+    params = {}
+    if branch:
+        params["ref"] = branch
+
+    # 1. Kiểm tra xem file đã tồn tại trên repo chưa để lấy SHA
+    current_sha = None
+    try:
+        get_resp = requests.get(api_url, headers=headers, params=params, timeout=15)
+        if get_resp.status_code == 200:
+            current_sha = get_resp.json().get("sha")
+    except Exception:
+        pass
+
+    # 2. Đọc file cục bộ và encode base64
+    try:
+        with open(local_file_path, "rb") as f:
+            content_bytes = f.read()
+        content_b64 = base64.b64encode(content_bytes).decode("utf-8")
+    except Exception as e:
+        return False, f"Lỗi đọc file: {e}"
+
+    # 3. Gửi request PUT để tạo mới hoặc cập nhật file
+    payload = {
+        "message": commit_message,
+        "content": content_b64
+    }
+    if current_sha:
+        payload["sha"] = current_sha
+    if branch:
+        payload["branch"] = branch
+
+    try:
+        put_resp = requests.put(api_url, headers=headers, json=payload, timeout=30)
+        if put_resp.status_code in (200, 201):
+            return True, None
+        return False, f"HTTP {put_resp.status_code}: {put_resp.text[:200]}"
+    except Exception as e:
+        return False, str(e)
 

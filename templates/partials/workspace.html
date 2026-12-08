@@ -1,0 +1,461 @@
+<!-- ═══════ WORKSPACE (Selected Project) ═══════ -->
+<div v-if="selectedProject" class="workspace-view">
+    <!-- Workspace Header -->
+    <div class="workspace-header">
+        <div class="workspace-title-group">
+            <button class="btn-icon" @click="goHome" title="Quay lại Trang chủ" v-html="icon('home', 16)"></button>
+            <div>
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                    <span class="workspace-title">[[ selectedProject.name ]]</span>
+                    <span v-if="isGitRepo" class="current-branch" :class="{ detached: selectedBranch === 'HEAD' }">
+                        <span class="icon" v-html="icon('branch', 12)"></span> [[ selectedBranch || 'HEAD' ]]
+                    </span>
+                    <span v-if="projectStatus.ahead > 0" class="remote-tag github mono">↑[[ projectStatus.ahead ]]</span>
+                    <span v-if="projectStatus.behind > 0" class="remote-tag gitea mono">↓[[ projectStatus.behind ]]</span>
+                </div>
+                <div class="workspace-path mono" :title="selectedProject.path">[[ selectedProject.path ]]</div>
+            </div>
+        </div>
+
+        <div class="workspace-actions" v-if="workspaceLayout.showToolbar">
+            <template v-if="isGitRepo">
+                <button class="btn btn-secondary btn-sm" @click="executeFetch" :disabled="syncing === 'fetch'" title="Fetch từ Remote">
+                    <span class="icon" v-html="icon('refresh', 13)"></span> [[ syncing === 'fetch' ? 'Fetching...' : 'Fetch' ]]
+                </button>
+                <button class="btn btn-secondary btn-sm" @click="executePull" :disabled="syncing === 'pull'" title="Pull về máy (u)">
+                    <span class="icon" v-html="icon('download', 13)"></span> [[ syncing === 'pull' ? 'Pulling...' : 'Pull' ]]
+                </button>
+                <button class="btn btn-primary btn-sm" @click="executePush" :disabled="syncing === 'push'" title="Push lên origin (p)">
+                    <span class="icon" v-html="icon('upload', 13)"></span> [[ syncing === 'push' ? 'Pushing...' : 'Push' ]]
+                </button>
+                <button v-if="remotes.length > 1 || (selectedProject.github_remote && selectedProject.gitea_remote)" class="btn btn-outline-primary btn-sm" @click="executePushAll" :disabled="syncing === 'push_all'" title="Đẩy đồng thời lên GitHub & Gitea">
+                    Push All
+                </button>
+                <button class="btn btn-secondary btn-sm" @click="executeStashPush" title="Lưu tạm thay đổi (Stash)">Stash</button>
+                <a class="btn btn-secondary btn-sm" :href="'/api/projects/' + selectedProject.id + '/archive-zip'" title="Tải mã nguồn .zip">
+                    <span class="icon" v-html="icon('archive', 13)"></span> ZIP
+                </a>
+            </template>
+            <button v-if="settings.fork_path" class="btn btn-secondary btn-sm" @click="openInFork" title="Mở trong Fork">
+                <span class="icon" v-html="icon('external', 13)"></span> Fork
+            </button>
+            <button class="btn btn-icon" @click="refreshAll" title="Làm mới (r)" v-html="icon('refresh', 15)"></button>
+            <button class="btn btn-icon" @click="deleteProject" title="Xóa dự án khỏi danh sách" style="color:var(--red)" v-html="icon('trash', 15)"></button>
+        </div>
+        <div v-else class="workspace-actions">
+            <button class="btn btn-secondary btn-xs" @click="toggleLayoutOption('showToolbar')">Hiện thanh tác vụ</button>
+        </div>
+    </div>
+
+    <!-- Non-Git Repo Init Banner -->
+    <div v-if="!isGitRepo" class="panel-card" style="margin-top:16px;text-align:center;padding:36px 20px">
+        <h3 style="margin-bottom:8px">Thư mục này chưa được khởi tạo Git</h3>
+        <p style="color:var(--text-secondary);margin-bottom:16px">Khởi tạo Git repository để theo dõi thay đổi, tạo commit và đồng bộ lên GitHub/Gitea.</p>
+        <button class="btn btn-primary" @click="initGitRepo" :disabled="initGitLoading">
+            [[ initGitLoading ? 'Đang khởi tạo...' : 'Khởi tạo Git Repository' ]]
+        </button>
+        <div v-if="initResult" class="result-box" :class="initResult.success ? 'success' : 'error'" style="margin-top:12px">[[ initResult.message ]]</div>
+    </div>
+
+    <!-- Workspace Tabs -->
+    <template v-else>
+        <div class="workspace-tabs">
+            <button class="tab-btn" :class="{ active: projectMainTab === 'unified' }" @click="projectMainTab = 'unified'; fetchGraph()">
+                <span class="icon" v-html="icon('command', 14)"></span> Tổng hợp (All-in-One)
+                <span class="tab-badge" v-if="projectStatus.files && projectStatus.files.length">[[ projectStatus.files.length ]]</span>
+            </button>
+            <button class="tab-btn" :class="{ active: projectMainTab === 'branches' }" @click="projectMainTab = 'branches'">
+                <span class="icon" v-html="icon('branch', 14)"></span> Nhánh, Tag &amp; Remote
+            </button>
+            <button class="tab-btn" :class="{ active: projectMainTab === 'files' }" @click="projectMainTab = 'files'">
+                <span class="icon" v-html="icon('folder', 14)"></span> Tệp tin
+            </button>
+            <button class="tab-btn" :class="{ active: projectMainTab === 'ota' }" @click="projectMainTab = 'ota'; autoDetectOtaAssets()">
+                <span class="icon" v-html="icon('rocket', 14)"></span> Phát hành &amp; OTA
+            </button>
+        </div>
+
+        <!-- ─── TAB 1: UNIFIED ALL-IN-ONE (CHANGES + DIFF + GRAPH & ROLLBACK) ─── -->
+        <template v-if="projectMainTab === 'unified'">
+            <!-- Customizable Layout & Toolbar Controls -->
+            <div class="layout-customizer-bar">
+                <div class="layout-pill-group">
+                    <span style="font-size:11px;color:var(--text-muted);font-weight:600">Bố cục:</span>
+                    <button class="layout-pill" :class="{ active: workspaceLayout.showChangesPane && workspaceLayout.showDiffPane && workspaceLayout.showGraphPane }" @click="applyLayoutPreset('all')">Tổng hợp 3 cột</button>
+                    <button class="layout-pill" :class="{ active: workspaceLayout.showChangesPane && workspaceLayout.showDiffPane && !workspaceLayout.showGraphPane }" @click="applyLayoutPreset('commit')">Tập trung Commit</button>
+                    <button class="layout-pill" :class="{ active: !workspaceLayout.showChangesPane && workspaceLayout.showDiffPane && workspaceLayout.showGraphPane }" @click="applyLayoutPreset('history')">Xem Lịch sử</button>
+                </div>
+                <div class="layout-pill-group">
+                    <span style="font-size:11px;color:var(--text-muted);font-weight:600">Ẩn/Hiện:</span>
+                    <button class="layout-pill" :class="{ active: workspaceLayout.showToolbar }" @click="toggleLayoutOption('showToolbar')">Thanh tác vụ</button>
+                    <button class="layout-pill" :class="{ active: workspaceLayout.showChangesPane }" @click="toggleLayoutOption('showChangesPane')">Thay đổi &amp; Commit</button>
+                    <button class="layout-pill" :class="{ active: workspaceLayout.showDiffPane }" @click="toggleLayoutOption('showDiffPane')">Diff</button>
+                    <button class="layout-pill" :class="{ active: workspaceLayout.showGraphPane }" @click="toggleLayoutOption('showGraphPane')">Đồ thị &amp; Lùi bản</button>
+                    <button class="btn-xs" @click="resetWorkspaceLayout" title="Khôi phục kích thước & bố cục mặc định">Đặt lại</button>
+                </div>
+            </div>
+
+            <div class="unified-layout">
+                <!-- PANE 1 (LEFT): CHANGES & COMMIT -->
+                <div v-if="workspaceLayout.showChangesPane" class="changes-left" :style="{ width: workspaceLayout.changesPaneWidth + 'px' }">
+                    <div class="file-section-header">
+                        <span>Thay đổi ([[ projectStatus.files ? projectStatus.files.length : 0 ]])</span>
+                        <div style="display:flex;gap:4px">
+                            <button class="btn-xs" @click="stageAll" :disabled="stagingProgress.active || !(projectStatus.files && projectStatus.files.length)">
+                                [[ stagingProgress.active ? stagingProgress.percent + '%' : 'Stage All' ]]
+                            </button>
+                            <button class="btn-xs" @click="unstageAll" :disabled="stagedCount === 0">Unstage</button>
+                        </div>
+                    </div>
+
+                    <div class="file-list">
+                        <div v-if="!projectStatus.files || projectStatus.files.length === 0" class="empty-state">
+                            Working tree sạch — không có thay đổi nào.
+                        </div>
+                        <div v-for="f in projectStatus.files" :key="f.path + f.status"
+                             class="file-item"
+                             :class="{ selected: !diffSourceCommit && diffFile === f.path }"
+                             @click="viewDiff(f.path)"
+                             @contextmenu.prevent="showContextMenu($event, f)">
+                            <div class="file-item-left">
+                                <input type="checkbox" :checked="isStaged(f)" @click.stop="toggleStage(f)" title="Stage / Unstage">
+                                <span class="file-status-badge" :class="'st-' + (f.status || 'M')[0]">[[ (f.status || 'M')[0] ]]</span>
+                                <span class="file-name mono" :title="f.path">[[ f.path ]]</span>
+                            </div>
+                            <button v-if="f.status === 'UU' || f.conflicted" class="btn-xs btn-danger" @click.stop="openConflictResolver(f.path)">Conflict</button>
+                        </div>
+                    </div>
+
+                    <!-- Commit Box -->
+                    <div class="commit-box">
+                        <textarea v-model="commitMessage" class="form-input" placeholder="Thông điệp commit (Ctrl+Enter)..." rows="2"></textarea>
+                        <textarea v-model="commitDescription" class="form-input" placeholder="Mô tả chi tiết (tùy chọn)..." rows="2" style="margin-top:6px"></textarea>
+                        <div style="display:flex;align-items:center;justify-content:space-between;margin-top:8px;gap:8px">
+                            <label class="checkbox-label" style="font-size:11.5px;color:var(--text-secondary)">
+                                <input type="checkbox" v-model="autoPushAfterCommit"> Tự động Push
+                            </label>
+                            <button class="btn btn-primary btn-sm" @click="executeCommit"
+                                    :disabled="committing || !commitMessage.trim() || stagingProgress.active || !(projectStatus.files && projectStatus.files.length)">
+                                [[ committing ? 'Đang commit...' : (stagedCount > 0 ? 'Commit (' + stagedCount + ')' : 'Stage & Commit') ]]
+                            </button>
+                        </div>
+                        <div v-if="commitResult" class="result-box" :class="commitResult.success ? 'success' : 'error'" style="margin-top:8px">
+                            [[ commitResult.message || commitResult.error ]]
+                        </div>
+                    </div>
+                </div>
+
+                <div v-if="workspaceLayout.showChangesPane && workspaceLayout.showDiffPane" class="drag-handle drag-handle-v" @mousedown.prevent="startResizeChangesPane"></div>
+
+                <!-- PANE 2 (CENTER): DIFF VIEWER -->
+                <div v-if="workspaceLayout.showDiffPane" class="changes-right">
+                    <div class="diff-toolbar">
+                        <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1">
+                            <span v-if="diffSourceCommit" class="remote-tag github mono" style="flex-shrink:0">
+                                Commit [[ (diffSourceCommit.hash || '').slice(0, 7) ]]
+                            </span>
+                            <span class="mono" style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+                                [[ diffFile || 'Chọn tệp thay đổi hoặc chọn commit bên phải để xem Diff' ]]
+                            </span>
+                        </div>
+                        <div style="display:flex;align-items:center;gap:8px">
+                            <button v-if="diffFile" class="btn-xs" @click="openFileInExplorer(diffFile)">Mở Explorer</button>
+                            <div class="diff-mode-toggle">
+                                <button class="diff-mode-btn" :class="{ active: diffViewMode === 'unified' }" @click="diffViewMode = 'unified'">Unified</button>
+                                <button class="diff-mode-btn" :class="{ active: diffViewMode === 'split' }" @click="diffViewMode = 'split'">Split</button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Conflict Resolver Bar -->
+                    <div v-if="activeConflictFile" style="padding:8px 12px;background:rgba(248,81,73,0.1);border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:8px">
+                        <span style="font-size:12px;color:var(--red)">Xung đột tại <strong class="mono">[[ activeConflictFile ]]</strong></span>
+                        <div style="display:flex;gap:6px">
+                            <button class="btn btn-xs btn-secondary" @click="resolveConflict(activeConflictFile, 'ours')">Accept Ours</button>
+                            <button class="btn btn-xs btn-secondary" @click="resolveConflict(activeConflictFile, 'theirs')">Accept Theirs</button>
+                        </div>
+                    </div>
+
+                    <div class="diff-body">
+                        <div v-if="!diffFile" class="empty-state" style="padding-top:60px">
+                            Chọn tệp ở cột trái hoặc chọn commit ở cột phải để kiểm tra thay đổi trước/sau.
+                        </div>
+
+                        <div v-else-if="isDiffGuarded" class="diff-guard-banner">
+                            <div style="display:flex;align-items:center;gap:8px;font-weight:600;color:var(--yellow)">
+                                <span class="icon" v-html="icon('alert', 16)"></span>
+                                <span>Tệp quá lớn ([[ diffLineCount ]] dòng) hoặc là tệp nhị phân — tạm ẩn để tránh treo trình duyệt.</span>
+                            </div>
+                            <button class="btn btn-secondary btn-sm" @click="forceShowLargeDiff">Vẫn hiển thị toàn bộ</button>
+                        </div>
+
+                        <template v-else-if="parsedDiff && parsedDiff.length && diffViewMode === 'unified'">
+                            <template v-for="(hunk, hi) in parsedDiff[0].hunks" :key="hi">
+                                <div class="diff-line hunk">[[ hunk.header ]]</div>
+                                <div v-for="(ln, li) in hunk.lines" :key="li" class="diff-line" :class="ln.type === 'add' || ln.type === '+' ? 'add' : (ln.type === 'del' || ln.type === '-' ? 'del' : '')">
+                                    <span class="diff-ln">[[ ln.old_line || ln.old_ln || '' ]]</span>
+                                    <span class="diff-ln">[[ ln.new_line || ln.new_ln || '' ]]</span>
+                                    <span class="diff-code">[[ ln.content ]]</span>
+                                </div>
+                            </template>
+                        </template>
+
+                        <template v-else-if="parsedDiff && parsedDiff.length && diffViewMode === 'split'">
+                            <template v-for="(row, ri) in splitDiffRows" :key="ri">
+                                <div v-if="row.type === 'hunk'" class="diff-line hunk">[[ row.header ]]</div>
+                                <div v-else class="diff-split-grid">
+                                    <div class="diff-split-cell" :class="row.left.kind">
+                                        <span class="diff-ln">[[ row.left.ln ]]</span>
+                                        <span class="diff-code">[[ row.left.text ]]</span>
+                                    </div>
+                                    <div class="diff-split-cell" :class="row.right.kind">
+                                        <span class="diff-ln">[[ row.right.ln ]]</span>
+                                        <span class="diff-code">[[ row.right.text ]]</span>
+                                    </div>
+                                </div>
+                            </template>
+                        </template>
+
+                        <pre v-else-if="diffContent" style="padding:12px;margin:0;white-space:pre-wrap">[[ diffContent ]]</pre>
+                        <div v-else class="empty-state">Không có nội dung diff.</div>
+                    </div>
+                </div>
+
+                <div v-if="workspaceLayout.showDiffPane && workspaceLayout.showGraphPane" class="drag-handle drag-handle-v" @mousedown.prevent="startResizeGraphPane"></div>
+
+                <!-- PANE 3 (RIGHT): COMMIT GRAPH & ROLLBACK -->
+                <div v-if="workspaceLayout.showGraphPane" class="graph-right" :style="{ width: workspaceLayout.graphPaneWidth + 'px' }">
+                    <div class="file-section-header">
+                        <span>Lịch sử &amp; Đồ thị ([[ graphData ? graphData.length : 0 ]])</span>
+                        <button class="btn-xs" @click="fetchGraph" title="Tải lại đồ thị">Làm mới</button>
+                    </div>
+
+                    <div class="graph-scroll">
+                        <div v-if="!graphData || graphData.length === 0" class="empty-state">Chưa có lịch sử commit.</div>
+                        <div v-for="(c, idx) in graphData" :key="c.hash"
+                             class="graph-row"
+                             :class="{ selected: selectedCommit && selectedCommit.hash === c.hash }"
+                             @click="selectedCommit = c">
+                            <!-- SVG Branch Lanes -->
+                            <svg :width="Math.max(36, ((c.active_lanes ? Math.max(...c.active_lanes, c.lane || 0) : (c.lane || 0)) + 1) * 14 + 10)" height="36" style="flex-shrink:0">
+                                <line v-for="al in (c.active_lanes || [])" :key="'al-'+al"
+                                      :x1="getLaneX(al)" y1="0" :x2="getLaneX(al)" y2="36"
+                                      :stroke="getLaneColor(al)" stroke-width="2" opacity="0.65" />
+                                <line v-for="pl in (c.parent_lanes || [])" :key="'pl-'+pl"
+                                      :x1="getLaneX(c.lane || 0)" y1="18" :x2="getLaneX(pl)" y2="36"
+                                      :stroke="getLaneColor(pl)" stroke-width="2" />
+                                <circle :cx="getLaneX(c.lane || 0)" cy="18" r="4.5"
+                                        :fill="getLaneColor(c.lane || 0)" stroke="var(--bg-secondary)" stroke-width="1.5" />
+                            </svg>
+
+                            <div style="flex:1;min-width:0">
+                                <div style="display:flex;align-items:center;gap:5px;overflow:hidden">
+                                    <span v-for="rf in parseRefs(c.refs)" :key="rf.name" class="remote-tag" :class="rf.type === 'tag' ? 'gitea' : 'github'" style="font-size:10px;padding:0 5px">
+                                        [[ rf.name ]]
+                                    </span>
+                                    <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500">[[ c.message ]]</span>
+                                </div>
+                                <div style="font-size:10.5px;color:var(--text-muted);display:flex;gap:6px">
+                                    <span class="mono">[[ (c.hash || '').slice(0, 7) ]]</span>
+                                    <span>[[ c.author ]]</span>
+                                    <span>[[ formatDate(c.date) ]]</span>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Commit Detail & Rollback Drawer -->
+                    <div v-if="selectedCommit" class="commit-detail-drawer">
+                        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:6px">
+                            <div style="min-width:0">
+                                <div class="mono" style="font-size:11px;color:var(--accent)">[[ (selectedCommit.full_hash || selectedCommit.hash || '').slice(0, 10) ]]</div>
+                                <div style="font-weight:600;font-size:12.5px">[[ selectedCommit.message ]]</div>
+                                <div style="font-size:11px;color:var(--text-secondary)">[[ selectedCommit.author ]] &middot; [[ formatDateVerbose(selectedCommit.date) ]]</div>
+                            </div>
+                            <button class="btn-close" @click="selectedCommit = null" title="Đóng chi tiết" v-html="icon('x', 14)"></button>
+                        </div>
+
+                        <!-- Rollback Actions -->
+                        <div style="display:flex;gap:5px;flex-wrap:wrap">
+                            <button class="btn btn-secondary btn-xs" @click="revertCommit(selectedCommit.full_hash || selectedCommit.hash)" title="Tạo commit mới đảo ngược thay đổi (An toàn)">
+                                Revert (An toàn)
+                            </button>
+                            <button class="btn btn-secondary btn-xs" @click="resetToCommit(selectedCommit.full_hash || selectedCommit.hash, 'soft')" title="Lùi HEAD, giữ nguyên code đang sửa">
+                                Reset Soft
+                            </button>
+                            <button class="btn btn-xs btn-danger" @click="safeHardReset(selectedCommit.full_hash || selectedCommit.hash)" title="Tự động Stash code chưa commit rồi lùi về bản này">
+                                Lùi về bản này (Auto-Stash)
+                            </button>
+                            <button class="btn btn-xs" @click="checkoutCommit(selectedCommit.full_hash || selectedCommit.hash)">Checkout</button>
+                            <button class="btn btn-xs" @click="promptCreateBranchFromCommit(selectedCommit.full_hash || selectedCommit.hash)">+ Nhánh</button>
+                        </div>
+
+                        <!-- Changed Files in Selected Commit -->
+                        <div v-if="selectedCommitDiff && selectedCommitDiff.length > 0">
+                            <div style="font-size:11px;font-weight:600;color:var(--text-muted);margin-bottom:4px">
+                                Tệp thay đổi trong commit ([[ selectedCommitDiff.length ]]):
+                            </div>
+                            <div v-for="cf in selectedCommitDiff" :key="cf.file"
+                                 class="file-item"
+                                 :class="{ selected: diffSourceCommit && diffFile === cf.file }"
+                                 style="padding:4px 6px"
+                                 @click="viewCommitFileDiff(cf, selectedCommit)">
+                                <span class="mono" style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">[[ cf.file ]]</span>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </template>
+
+        <!-- ─── TAB 2: BRANCHES, TAGS & REMOTES ─── -->
+        <div v-if="projectMainTab === 'branches'" style="margin-top:12px;display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px;overflow-y:auto">
+            <div class="panel-card">
+                <div class="panel-card-title">Nhánh (Local &amp; Remote)</div>
+                <div class="input-row" style="margin-bottom:10px">
+                    <input type="text" v-model="newBranchName" class="form-input" placeholder="Tên nhánh mới...">
+                    <button class="btn btn-primary btn-sm" @click="createBranch" :disabled="!newBranchName.trim()">Tạo</button>
+                </div>
+                <div v-for="b in branches" :key="b.name" class="file-item" @click="switchBranch(b.name)">
+                    <span class="mono" :style="{ color: b.current ? 'var(--accent)' : 'var(--text-primary)', fontWeight: b.current ? 600 : 400 }">[[ b.name ]]</span>
+                    <div style="display:flex;gap:4px">
+                        <span v-if="b.current" class="remote-tag github">Hiện tại</span>
+                        <button v-if="!b.current && !b.remote" class="btn-xs btn-danger" @click.stop="deleteBranch(b.name)">Xóa</button>
+                    </div>
+                </div>
+            </div>
+
+            <div class="panel-card">
+                <div class="panel-card-title">Remotes &amp; Kết nối GitHub / Gitea</div>
+                <div style="display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap">
+                    <button class="btn btn-secondary btn-sm" @click="openCreateRemoteModal('github')">+ Tạo GitHub Repo</button>
+                    <button class="btn btn-secondary btn-sm" @click="openCreateRemoteModal('gitea')">+ Tạo Gitea Repo</button>
+                    <button class="btn btn-primary btn-sm" @click="openCreateRemoteModal('both')">+ Tạo cả 2</button>
+                </div>
+                <div v-for="rm in remotes" :key="rm.name + rm.url" class="file-item" style="cursor:default">
+                    <div style="min-width:0">
+                        <strong class="mono">[[ rm.name ]]</strong>
+                        <div class="mono" style="font-size:11px;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis">[[ rm.url ]]</div>
+                    </div>
+                    <button class="btn-xs btn-danger" @click="removeRemoteByName(rm.name)">Xóa</button>
+                </div>
+            </div>
+        </div>
+
+        <!-- ─── TAB 3: FILE TREE ─── -->
+        <div v-if="projectMainTab === 'files'" style="margin-top:12px;display:flex;gap:12px;flex:1;min-height:0">
+            <div class="panel-card" style="width:300px;display:flex;flex-direction:column;margin-bottom:0">
+                <input type="text" v-model="treeSearchQuery" class="form-input" placeholder="Tìm tệp..." style="margin-bottom:8px">
+                <div style="flex:1;overflow-y:auto">
+                    <div v-for="item in visibleFileTree" :key="item.path" class="file-item" @click="onTreeItemClick(item)">
+                        <span class="mono" style="font-size:12px">[[ item.type === 'tree' ? '📁 ' : '' ]][[ item.name ]]</span>
+                    </div>
+                </div>
+            </div>
+            <div class="panel-card" style="flex:1;overflow:auto;margin-bottom:0">
+                <div class="panel-card-title mono">[[ viewingFile || 'Chọn một tệp để xem nội dung' ]]</div>
+                <pre v-if="fileContent" class="mono" style="font-size:12px;white-space:pre-wrap">[[ fileContent ]]</pre>
+            </div>
+        </div>
+
+        <!-- ─── TAB 4: OTA RELEASE CENTER ─── -->
+        <div v-if="projectMainTab === 'ota'" style="margin-top:12px;overflow-y:auto;padding-bottom:20px">
+            <div class="panel-card">
+                <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px">
+                    <div>
+                        <div class="panel-card-title" style="margin-bottom:2px">Trung tâm Phát hành &amp; OTA</div>
+                        <span class="help-text" style="margin-top:0">Hỗ trợ GitHub/Gitea Release, Kiến trúc 2 Repo OTA, TYMAP Waze OTA và đồng bộ NAS.</span>
+                    </div>
+                    <div style="display:flex;gap:8px;align-items:center">
+                        <button class="btn btn-secondary btn-sm" @click="autoDetectOtaAssets" :disabled="otaDetecting">
+                            [[ otaDetecting ? 'Đang quét...' : 'Quét tự động APK/BIN' ]]
+                        </button>
+                        <button class="btn btn-secondary btn-sm" @click="initOtaProjectTemplate" :disabled="otaInitLoading">
+                            [[ otaInitLoading ? 'Đang tạo...' : 'Khởi tạo mẫu OTA' ]]
+                        </button>
+                    </div>
+                </div>
+            </div>
+
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:12px">
+                <div class="panel-card">
+                    <div class="panel-card-title">1. Phiên bản &amp; Tệp phát hành</div>
+                    <div class="input-row">
+                        <div class="form-group" style="flex:1">
+                            <label>Tag phát hành *</label>
+                            <input type="text" v-model="otaReleaseTag" class="form-input mono" placeholder="v1.0.0">
+                        </div>
+                        <div class="form-group" style="width:110px">
+                            <label>App Code</label>
+                            <input type="number" v-model="otaAppVerCode" class="form-input mono">
+                        </div>
+                        <div class="form-group" style="width:110px">
+                            <label>FW Code</label>
+                            <input type="number" v-model="otaFwVerCode" class="form-input mono">
+                        </div>
+                    </div>
+                    <div class="form-group">
+                        <label>Android App (.apk)</label>
+                        <div class="input-row">
+                            <input type="text" v-model="otaApkPath" @change="saveOtaCustomConfig(true)" class="form-input mono" placeholder="C:\...\app-debug.apk">
+                            <button class="btn btn-secondary btn-sm" @click="browseOtaFile('apk')">Duyệt...</button>
+                        </div>
+                    </div>
+                    <div class="form-group">
+                        <label>Firmware ESP32 chính (.bin)</label>
+                        <div class="input-row">
+                            <input type="text" v-model="otaBinPath" @change="saveOtaCustomConfig(true)" class="form-input mono" placeholder="C:\...\firmware.bin">
+                            <button class="btn btn-secondary btn-sm" @click="browseOtaFile('bin')">Duyệt...</button>
+                        </div>
+                    </div>
+                    <div class="form-group">
+                        <label>Firmware ESP32 phụ (.bin)</label>
+                        <div class="input-row">
+                            <input type="text" v-model="otaOledBinPath" @change="saveOtaCustomConfig(true)" class="form-input mono" placeholder="Tùy chọn">
+                            <button class="btn btn-secondary btn-sm" @click="browseOtaFile('oled_bin')">Duyệt...</button>
+                        </div>
+                    </div>
+                    <div class="form-group">
+                        <label>Changelog</label>
+                        <textarea v-model="otaChangelog" class="form-input" rows="2" placeholder="Ghi chú thay đổi phiên bản..."></textarea>
+                    </div>
+                </div>
+
+                <div class="panel-card">
+                    <div class="panel-card-title">2. Kênh phân phối &amp; Thực thi</div>
+                    <div class="form-group">
+                        <label>URL Repo OTA Public (Kiến trúc 2 Repo)</label>
+                        <input type="text" v-model="otaPublicRepoUrl" @change="saveOtaCustomConfig(true)" class="form-input mono" placeholder="https://github.com/user/project-ota.git">
+                    </div>
+                    <div style="display:flex;gap:14px;flex-wrap:wrap;margin-bottom:14px">
+                        <label class="checkbox-label"><input type="checkbox" v-model="otaAutoBuildApk"> Tự động Build APK</label>
+                        <label class="checkbox-label"><input type="checkbox" v-model="otaSyncNas"> Đồng bộ NAS Fusion Engine</label>
+                    </div>
+                    <button class="btn btn-primary btn-full" @click="submitOtaRelease" :disabled="otaLoading || wazeOtaLoading">
+                        [[ otaLoading ? 'Đang xử lý phát hành OTA...' : (otaPublicRepoUrl && otaPublicRepoUrl.trim() ? 'Tạo Release & Đẩy OTA sang Repo 2' : 'Tạo Release & Đẩy OTA sang Gitea + GitHub') ]]
+                    </button>
+
+                    <div v-if="hasWazeOta" style="margin-top:14px;padding:12px;border:1px solid rgba(88,166,255,0.35);border-radius:var(--radius);background:rgba(88,166,255,0.06)">
+                        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+                            <strong style="font-size:12.5px">TYMAP Waze OTA (GitHub Releases)</strong>
+                            <span v-if="wazeOtaBuildId" class="mono" style="font-size:11px;color:var(--text-muted)">Build #[[ wazeOtaBuildId ]]</span>
+                        </div>
+                        <label class="checkbox-label" style="margin-bottom:8px">
+                            <input type="checkbox" v-model="wazeBuildBeforeRelease"> Build &amp; ký lại TYMAP_Waze_full.apk
+                        </label>
+                        <button class="btn btn-secondary btn-full" @click="submitWazeOtaRelease" :disabled="wazeOtaLoading || otaLoading">
+                            [[ wazeOtaLoading ? 'Đang build & upload TYMAP Waze OTA...' : 'Phát hành TYMAP Waze OTA lên GitHub Releases' ]]
+                        </button>
+                    </div>
+
+                    <div v-if="otaResult" class="result-box" :class="otaResult.success ? 'success' : 'error'" style="margin-top:12px">
+                        <div v-if="otaResult.success">
+                            <div v-for="log in otaResult.logs" :key="log">[[ log ]]</div>
+                        </div>
+                        <div v-else>[[ otaResult.error ]]</div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </template>
+</div>

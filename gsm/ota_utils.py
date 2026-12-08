@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import shutil
 from pathlib import Path
-from typing import Dict, Any, Optional
+from typing import Dict, Any
 
 from gsm.api_utils import parse_github_repo_url, create_github_release, upload_github_asset
 from gsm.storage import get_token
@@ -39,6 +39,13 @@ def find_release_assets(project_path: str) -> Dict[str, Any]:
         "suggested_app_code": 2,
         "suggested_fw_code": 2,
         "changelog": "",
+        "has_waze_ota": False,
+        "waze_apk_path": "",
+        "waze_manifest_path": "",
+        "waze_build_script": "",
+        "waze_ota_build_id": 0,
+        "waze_build_name": "",
+        "waze_changelog": "",
     }
 
     if not project_path or not os.path.exists(project_path):
@@ -100,22 +107,52 @@ def find_release_assets(project_path: str) -> Dict[str, Any]:
             break
 
     if not result["apk_path"]:
-        # Quét đệ quy tìm file .apk mới nhất trong thư mục dự án
+        # Quét đệ quy tìm file .apk mới nhất trong thư mục dự án (loại trừ waze/ và .gradle)
         try:
-            apks = [p for p in proj_dir.glob("**/*.apk") if ".gradle" not in str(p)]
+            apks = [
+                p for p in proj_dir.glob("**/*.apk")
+                if ".gradle" not in str(p) and "waze" not in [part.lower() for part in p.relative_to(proj_dir).parts]
+            ]
             if apks:
                 apks.sort(key=lambda p: p.stat().st_mtime, reverse=True)
                 result["apk_path"] = str(apks[0])
         except Exception:
             pass
 
+    # 2b. Phát hiện cấu hình TYMAP Waze OTA nếu dự án có thư mục waze/
+    waze_manifest = proj_dir / "waze" / "tymap_waze_ota.json"
+    waze_apk = proj_dir / "waze" / "TYMAP_Waze_full.apk"
+    waze_studio_ps1 = proj_dir / "waze" / "WazeStudio" / "scripts" / "build_waze_studio.ps1"
+    waze_mod_ps1 = proj_dir / "waze" / "WazeModStudio" / "scripts" / "build_tymap_waze.ps1"
+    waze_build_ps1 = waze_studio_ps1 if waze_studio_ps1.exists() else waze_mod_ps1
+    if waze_manifest.exists() or waze_build_ps1.exists():
+        result["has_waze_ota"] = True
+        if waze_manifest.exists():
+            result["waze_manifest_path"] = str(waze_manifest)
+            try:
+                with open(waze_manifest, "r", encoding="utf-8-sig") as wf:
+                    w_data = json.load(wf)
+                w_build = w_data.get("build", {})
+                result["waze_ota_build_id"] = int(w_build.get("otaBuildId", 0) or 0)
+                result["waze_build_name"] = w_build.get("buildName", "")
+                result["waze_changelog"] = w_data.get("changelog", "")
+            except Exception as e:
+                log.warning(f"Error parsing {waze_manifest}: {e}")
+        if waze_apk.exists():
+            result["waze_apk_path"] = str(waze_apk)
+        if waze_build_ps1.exists():
+            result["waze_build_script"] = str(waze_build_ps1)
+
     # 3. Tìm file firmware.bin ESP32 (Chính / Mặc định)
     bin_candidates = [
+        proj_dir / "tymap-factory" / "binaries" / "android.bin",
+        proj_dir / "tymap-factory" / "binaries" / "android_oled.bin",
+        proj_dir / "TYMAP" / "firmware" / "esp32_c3_oled" / ".pio" / "build" / "esp32-c3-devkitm-1" / "firmware.bin",
         proj_dir / "TYMAP" / "firmware" / "esp32_s3_gc9a01" / ".pio" / "build" / "esp32-s3-devkitc-1" / "firmware.bin",
-        proj_dir / "firmware" / "esp32_s3_gc9a01" / ".pio" / "build" / "esp32-s3-devkitc-1" / "firmware.bin",
+        proj_dir / "firmware" / "esp32_c3_oled" / ".pio" / "build" / "esp32-c3-devkitm-1" / "firmware.bin",
+        proj_dir / ".pio" / "build" / "esp32-c3-devkitm-1" / "firmware.bin",
         proj_dir / ".pio" / "build" / "esp32-s3-devkitc-1" / "firmware.bin",
         proj_dir / ".pio" / "build" / "esp32dev" / "firmware.bin",
-        proj_dir / ".pio" / "build" / "esp32-c3-devkitm-1" / "firmware.bin",
         proj_dir / "build" / "firmware.bin",
         proj_dir / "firmware.bin"
     ]
@@ -143,10 +180,13 @@ def find_release_assets(project_path: str) -> Dict[str, Any]:
         except Exception:
             pass
 
-    # 4. Tìm file firmware.bin ESP32 phụ / tùy chọn (nếu có thêm file .bin thứ hai)
+    # 4. Tìm file firmware.bin ESP32 phụ / tùy chọn (iOS Sygic hoặc GC9A01)
     oled_candidates = [
+        proj_dir / "tymap-factory" / "binaries" / "ios.bin",
+        proj_dir / "firmware_sygic_ble" / ".pio" / "build" / "esp32-c3-devkitm-1" / "firmware.bin",
+        proj_dir / "tymap-factory" / "binaries" / "android_gc9a01.bin",
+        proj_dir / "TYMAP" / "firmware" / "esp32_s3_gc9a01" / ".pio" / "build" / "esp32-s3-devkitc-1" / "firmware.bin",
         proj_dir / "TYMAP" / "firmware" / "esp32_c3_oled" / ".pio" / "build" / "esp32-c3-devkitm-1" / "firmware.bin",
-        proj_dir / "firmware" / "esp32_c3_oled" / ".pio" / "build" / "esp32-c3-devkitm-1" / "firmware.bin",
     ]
     for oled_file in oled_candidates:
         if oled_file.exists() and str(oled_file) != result["bin_path"]:
@@ -279,8 +319,8 @@ def publish_two_repo_ota(
 
         if clone_proc.returncode != 0:
             logs.append("ℹ️ Repo 2 chưa có commit hoặc clone trực tiếp thất bại, tiến hành khởi tạo git repository...")
-            subprocess.run(["git", "init"], cwd=temp_dir, capture_output=True, text=True)
-            subprocess.run(["git", "remote", "add", "origin", auth_repo_url], cwd=temp_dir, capture_output=True, text=True)
+            subprocess.run(["git", "init"], cwd=temp_dir, capture_output=True, text=True, timeout=30)
+            subprocess.run(["git", "remote", "add", "origin", auth_repo_url], cwd=temp_dir, capture_output=True, text=True, timeout=30)
 
         docs_dir = Path(temp_dir) / "docs"
         docs_dir.mkdir(parents=True, exist_ok=True)
@@ -366,11 +406,31 @@ def publish_two_repo_ota(
             "firmware": {
                 "versionCode": int(fw_ver_code),
                 "versionName": clean_version_name,
+                "display": "GC9A01",
+                "chip": "ESP32-S3",
                 "binUrl": public_bin_url,
                 "binName": bin_filename if bin_path else "firmware.bin",
                 "secondaryBinUrl": public_oled_bin_url if oled_bin_path else "",
                 "secondaryBinName": oled_bin_filename if oled_bin_path else "",
                 "oledBinUrl": public_oled_bin_url,
+                "changelog": changelog,
+            },
+            "firmware_oled": {
+                "versionCode": int(fw_ver_code),
+                "versionName": clean_version_name,
+                "display": "OLED",
+                "chip": "ESP32-C3",
+                "binUrl": public_bin_url,
+                "binName": bin_filename if bin_path else "firmware.bin",
+                "changelog": changelog,
+            },
+            "firmware_ios": {
+                "versionCode": int(fw_ver_code),
+                "versionName": clean_version_name,
+                "display": "iOS Sygic BLE",
+                "chip": "ESP32-C3",
+                "binUrl": public_oled_bin_url if (oled_bin_path and "ios" in oled_bin_filename.lower()) else "",
+                "binName": oled_bin_filename if oled_bin_path else "",
                 "changelog": changelog,
             },
             "assets": []
@@ -397,6 +457,27 @@ def publish_two_repo_ota(
                         "url": ef_url
                     })
 
+                    # Tự động map chính xác phân vùng firmware tương ứng
+                    ef_lower = ef_filename.lower()
+                    if "gc9a01" in ef_lower:
+                        version_data["firmware"]["binUrl"] = ef_url
+                        version_data["firmware"]["binName"] = ef_filename
+                    if "ios" in ef_lower:
+                        version_data["firmware_ios"]["binUrl"] = ef_url
+                        version_data["firmware_ios"]["binName"] = ef_filename
+                    if "oled" in ef_lower:
+                        version_data["firmware_oled"]["binUrl"] = ef_url
+                        version_data["firmware_oled"]["binName"] = ef_filename
+
+                    # Nếu là file web (HTML, CSS, JS) hoặc trang đích, tự động đồng bộ vào /docs và root Repo 2 để chạy trên GitHub Pages
+                    if ef_filename.lower().endswith((".html", ".htm", ".css", ".js", ".png", ".jpg", ".jpeg", ".svg")):
+                        try:
+                            shutil.copy2(ef_path, docs_dir / ef_filename)
+                            shutil.copy2(ef_path, Path(temp_dir) / ef_filename)
+                            logs.append(f"🌐 Đã đồng bộ file web {ef_filename} vào /docs để hiển thị trực tiếp trên GitHub Pages")
+                        except Exception as e_web:
+                            logs.append(f"⚠️ Không thể đồng bộ file web {ef_filename}: {e_web}")
+
         with open(docs_dir / "version.json", "w", encoding="utf-8") as f_v:
             json.dump(version_data, f_v, ensure_ascii=False, indent=2)
 
@@ -404,27 +485,35 @@ def publish_two_repo_ota(
         with open(Path(temp_dir) / "version.json", "w", encoding="utf-8") as f_vr:
             json.dump(version_data, f_vr, ensure_ascii=False, indent=2)
 
+        # Đồng bộ tymap_waze_ota.json nếu dự án có
+        local_waze_manifest = proj_p / "waze" / "tymap_waze_ota.json"
+        if local_waze_manifest.exists():
+            shutil.copy2(local_waze_manifest, docs_dir / "tymap_waze_ota.json")
+            shutil.copy2(local_waze_manifest, Path(temp_dir) / "tymap_waze_ota.json")
+            logs.append("🌐 Đã đồng bộ tymap_waze_ota.json sang Repo 2")
+
         logs.append(f"✅ Đã ghi docs/version.json (App code: {app_ver_code}, FW code: {fw_ver_code}, Assets: {len(extra_assets_list) + 2})")
 
         # Bước 3: Push Repo 2 qua subprocess
         logs.append("🚀 Bước 3: Thực hiện Git add, commit và push /docs lên Repo 2...")
-        subprocess.run(["git", "config", "user.name", "Git Smart Manager"], cwd=temp_dir, capture_output=True, text=True)
-        subprocess.run(["git", "config", "user.email", "gsm@antigravity.local"], cwd=temp_dir, capture_output=True, text=True)
+        subprocess.run(["git", "config", "user.name", "Git Smart Manager"], cwd=temp_dir, capture_output=True, text=True, timeout=30)
+        subprocess.run(["git", "config", "user.email", "gsm@antigravity.local"], cwd=temp_dir, capture_output=True, text=True, timeout=30)
 
-        subprocess.run(["git", "add", "docs"], cwd=temp_dir, capture_output=True, text=True)
-        subprocess.run(["git", "add", "version.json"], cwd=temp_dir, capture_output=True, text=True)
+        subprocess.run(["git", "add", "docs"], cwd=temp_dir, capture_output=True, text=True, timeout=30)
+        subprocess.run(["git", "add", "version.json"], cwd=temp_dir, capture_output=True, text=True, timeout=30)
+        subprocess.run(["git", "add", "-A"], cwd=temp_dir, capture_output=True, text=True, timeout=30)
 
-        st = subprocess.run(["git", "status", "--porcelain"], cwd=temp_dir, capture_output=True, text=True)
+        st = subprocess.run(["git", "status", "--porcelain"], cwd=temp_dir, capture_output=True, text=True, timeout=30)
         if st.stdout.strip():
             c_res = subprocess.run(
                 ["git", "commit", "-m", f"release(ota): publish web and version.json for {tag_name}"],
-                cwd=temp_dir, capture_output=True, text=True
+                cwd=temp_dir, capture_output=True, text=True, timeout=30
             )
             if c_res.returncode == 0:
                 logs.append(f"💾 Đã commit thay đổi cho /docs ({tag_name})")
 
         # Ensure branch is main
-        subprocess.run(["git", "branch", "-M", "main"], cwd=temp_dir, capture_output=True, text=True)
+        subprocess.run(["git", "branch", "-M", "main"], cwd=temp_dir, capture_output=True, text=True, timeout=30)
         push_res = subprocess.run(["git", "push", "-u", "origin", "HEAD:main"], cwd=temp_dir, capture_output=True, text=True, timeout=60)
         if push_res.returncode != 0:
             # Fallback nếu branch hiện tại là master
@@ -492,3 +581,112 @@ def publish_two_repo_ota(
         }
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def publish_waze_ota(
+    project_path: str,
+    public_repo_url: str = "",
+    build_waze: bool = True,
+    changelog: str = "",
+    github_token: str = "",
+) -> dict:
+    """
+    Build (tùy chọn) và phát hành bản cập nhật TYMAP Waze lên GitHub Releases
+    (ví dụ: https://github.com/phamngocty/tymapwebside/releases) kèm asset
+    TYMAP_Waze_full.apk + tymap_waze_ota.json và đồng bộ manifest lên nhánh main.
+    """
+    logs = []
+    token = github_token or get_token("github_token") or ""
+    if not token:
+        raise ValueError("Chưa cấu hình GitHub token. Vui lòng vào Cài Đặt nhập token trước khi phát hành OTA.")
+
+    repo_url = (public_repo_url or "https://github.com/phamngocty/tymapwebside.git").strip()
+    owner, repo = parse_github_repo_url(repo_url)
+    if not owner or not repo:
+        raise ValueError(f"URL Repository OTA công khai không hợp lệ: '{repo_url}'")
+
+    proj_p = Path(project_path)
+    waze_dir = proj_p / "waze"
+    studio_script = waze_dir / "WazeStudio" / "scripts" / "build_waze_studio.ps1"
+    mod_script = waze_dir / "WazeModStudio" / "scripts" / "build_tymap_waze.ps1"
+    build_script = studio_script if studio_script.exists() else mod_script
+    manifest_path = waze_dir / "tymap_waze_ota.json"
+    apk_path = waze_dir / "TYMAP_Waze_full.apk"
+
+    if build_waze:
+        if not build_script.exists():
+            raise FileNotFoundError(f"Không tìm thấy script build Waze: {build_script}")
+        logs.append("🔨 Đang biên dịch & ký TYMAP_Waze_full.apk...")
+        cmd = ["powershell", "-ExecutionPolicy", "Bypass", "-File", str(build_script)]
+        if changelog and changelog.strip():
+            cmd.extend(["-Changelog", changelog.strip()])
+        proc = subprocess.run(cmd, cwd=str(proj_p), capture_output=True, text=True, timeout=600)
+        if proc.returncode != 0:
+            err_msg = (proc.stderr or proc.stdout or "").strip()[-400:]
+            raise RuntimeError(f"Build TYMAP Waze thất bại: {err_msg}")
+        logs.append("✅ Đã build & ký TYMAP_Waze_full.apk thành công")
+
+    if not manifest_path.exists():
+        raise FileNotFoundError(f"Không tìm thấy manifest: {manifest_path}")
+    if not apk_path.exists():
+        raise FileNotFoundError(f"Không tìm thấy APK: {apk_path}")
+
+    with open(manifest_path, "r", encoding="utf-8-sig") as f:
+        manifest_data = json.load(f)
+
+    build_info = manifest_data.get("build", {})
+    tag_name = (build_info.get("id") or "").strip()
+    build_name = (build_info.get("buildName") or tag_name).strip()
+    rel_changelog = (changelog or manifest_data.get("changelog") or build_name).strip()
+    if not tag_name:
+        raise ValueError("tymap_waze_ota.json thiếu build.id")
+
+    logs.append(f"☁️ Đang tạo GitHub Release '{tag_name}' trên {owner}/{repo}...")
+    rel = create_github_release(token, owner, repo, tag_name, name=build_name, body=rel_changelog)
+    if not rel:
+        raise RuntimeError(f"Không thể tạo hoặc tìm thấy Release {tag_name} trên {owner}/{repo}")
+    rel_id = rel.get("id")
+
+    asset_apk, err_apk = upload_github_asset(token, owner, repo, rel_id, str(apk_path), custom_name="TYMAP_Waze_full.apk")
+    if not asset_apk:
+        raise RuntimeError(f"Upload TYMAP_Waze_full.apk thất bại: {err_apk}")
+    logs.append(f"📦 Đã upload TYMAP_Waze_full.apk lên release {tag_name}")
+
+    asset_json, err_json = upload_github_asset(token, owner, repo, rel_id, str(manifest_path), custom_name="tymap_waze_ota.json")
+    if not asset_json:
+        raise RuntimeError(f"Upload tymap_waze_ota.json thất bại: {err_json}")
+    logs.append(f"📄 Đã upload tymap_waze_ota.json lên release {tag_name}")
+
+    # Đồng bộ tymap_waze_ota.json lên nhánh main và /docs của Repo 2
+    auth_repo_url = f"https://x-access-token:{token}@github.com/{owner}/{repo}.git"
+    temp_dir = tempfile.mkdtemp(prefix="gsm_waze_ota_")
+    try:
+        clone_proc = subprocess.run(["git", "clone", auth_repo_url, "."], cwd=temp_dir, capture_output=True, text=True, timeout=120)
+        if clone_proc.returncode == 0:
+            shutil.copy2(manifest_path, Path(temp_dir) / "tymap_waze_ota.json")
+            docs_dir = Path(temp_dir) / "docs"
+            docs_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(manifest_path, docs_dir / "tymap_waze_ota.json")
+            subprocess.run(["git", "config", "user.name", "Git Smart Manager"], cwd=temp_dir, capture_output=True, text=True, timeout=30)
+            subprocess.run(["git", "config", "user.email", "gsm@antigravity.local"], cwd=temp_dir, capture_output=True, text=True, timeout=30)
+            subprocess.run(["git", "add", "tymap_waze_ota.json", "docs/tymap_waze_ota.json"], cwd=temp_dir, capture_output=True, text=True, timeout=30)
+            st = subprocess.run(["git", "status", "--porcelain"], cwd=temp_dir, capture_output=True, text=True, timeout=30)
+            if st.stdout.strip():
+                subprocess.run(["git", "commit", "-m", f"Release {tag_name} ({build_name})"], cwd=temp_dir, capture_output=True, text=True, timeout=30)
+                subprocess.run(["git", "branch", "-M", "main"], cwd=temp_dir, capture_output=True, text=True, timeout=30)
+                push_res = subprocess.run(["git", "push", "-u", "origin", "HEAD:main"], cwd=temp_dir, capture_output=True, text=True, timeout=60)
+                if push_res.returncode == 0:
+                    logs.append("✅ Đã đồng bộ tymap_waze_ota.json lên nhánh main")
+                else:
+                    logs.append(f"⚠️ Cảnh báo push tymap_waze_ota.json: {push_res.stderr.strip()}")
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+    return {
+        "success": True,
+        "logs": logs,
+        "tag_name": tag_name,
+        "build_name": build_name,
+        "ota_build_id": build_info.get("otaBuildId", 0),
+        "html_url": rel.get("html_url", f"https://github.com/{owner}/{repo}/releases/tag/{tag_name}"),
+    }

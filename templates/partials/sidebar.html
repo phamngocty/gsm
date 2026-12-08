@@ -1,0 +1,54 @@
+<!-- Sidebar: Navigation & Branch Tree -->
+<aside class="sidebar" :class="{ collapsed: sidebarCollapsed }" :style="{ width: sidebarCollapsed ? '56px' : sidebarWidth + 'px' }">
+    <div class="sidebar-header">
+        <span v-if="!sidebarCollapsed" class="sidebar-title">Điều hướng</span>
+        <button class="btn-icon" @click="toggleSidebar" :title="sidebarCollapsed ? 'Mở rộng sidebar' : 'Thu gọn sidebar'" v-html="icon('panelLeft', 15)"></button>
+    </div>
+    <nav class="nav-tabs">
+        <button class="nav-btn" :class="{ active: navTab === 'home' && !selectedProject }" @click="goHome" title="Trang chủ">
+            <span class="icon" v-html="icon('home', 16)"></span>
+            <span v-if="!sidebarCollapsed">Trang chủ</span>
+        </button>
+        <button class="nav-btn" :class="{ active: navTab === 'clone' && !selectedProject }" @click="navTab='clone';selectedProject=null" title="Clone repo">
+            <span class="icon" v-html="icon('download', 16)"></span>
+            <span v-if="!sidebarCollapsed">Clone Repo</span>
+        </button>
+        <button class="nav-btn" :class="{ active: navTab === 'create' && !selectedProject }" @click="navTab='create';selectedProject=null" title="Tạo repo">
+            <span class="icon" v-html="icon('plus', 16)"></span>
+            <span v-if="!sidebarCollapsed">Tạo Repo</span>
+        </button>
+        <button class="nav-btn" :class="{ active: navTab === 'gitea_browse' && !selectedProject }" @click="navTab='gitea_browse';selectedProject=null;fetchDashboardGiteaRepos()" title="Kho Gitea">
+            <span class="icon" v-html="icon('server', 16)"></span>
+            <span v-if="!sidebarCollapsed">Kho Gitea</span>
+        </button>
+        <button class="nav-btn" :class="{ active: navTab === 'github_browse' && !selectedProject }" @click="navTab='github_browse';selectedProject=null;fetchDashboardGithubRepos()" title="Kho GitHub">
+            <span class="icon" v-html="icon('github', 16)"></span>
+            <span v-if="!sidebarCollapsed">Kho GitHub</span>
+        </button>
+        <button class="nav-btn" :class="{ active: showSettingsModal }" @click="openSettings" title="Cài đặt">
+            <span class="icon" v-html="icon('settings', 16)"></span>
+            <span v-if="!sidebarCollapsed">Cài đặt</span>
+        </button>
+    </nav>
+
+    <!-- Branch tree in sidebar -->
+    <div v-if="!sidebarCollapsed && selectedProject && isGitRepo && branches.length > 0" class="sidebar-section">
+        <div class="sidebar-section-title">Nhánh ([[ branches.length ]])</div>
+        <div class="sidebar-branch-list">
+            <div v-for="b in branches" :key="b.name"
+                 class="sidebar-branch-item"
+                 :class="{ 'sidebar-branch-current': b.current, 'sidebar-branch-remote': b.remote && !b.current }"
+                 @click="switchBranch(b.name)"
+                 :title="b.current ? 'Đang ở nhánh này' : (b.remote ? 'Remote: ' + b.name : 'Chuyển sang ' + b.name)">
+                <span class="icon" v-html="icon(b.current ? 'check' : 'branch', 13)"></span>
+                <span class="sidebar-branch-name mono">[[ b.name ]]</span>
+            </div>
+        </div>
+    </div>
+
+    <div v-if="!sidebarCollapsed" class="sidebar-footer">
+        <span>[[ filteredProjects.length ]] dự án</span>
+        <span class="kbd">Ctrl+K</span>
+    </div>
+</aside>
+<div v-if="!sidebarCollapsed" class="drag-handle drag-handle-v" @mousedown.prevent="startResizeSidebar"></div>

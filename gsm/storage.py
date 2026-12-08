@@ -89,6 +89,29 @@ def update_project_ota(project_id: str, enable_ota: bool) -> bool:
     return found
 
 
+def update_project_ota_config(project_id: str, ota_config: dict) -> bool:
+    """Save persistent custom OTA settings (extra files, custom paths, public repo) for a project."""
+    projects = load_projects()
+    found = False
+    for p in projects:
+        if p.get("id") == project_id:
+            if "ota_extra_files" in ota_config:
+                p["ota_extra_files"] = ota_config["ota_extra_files"]
+            if "ota_apk_path" in ota_config:
+                p["ota_apk_path"] = ota_config["ota_apk_path"]
+            if "ota_bin_path" in ota_config:
+                p["ota_bin_path"] = ota_config["ota_bin_path"]
+            if "ota_oled_bin_path" in ota_config:
+                p["ota_oled_bin_path"] = ota_config["ota_oled_bin_path"]
+            if "ota_public_repo_url" in ota_config:
+                p["ota_public_repo_url"] = ota_config["ota_public_repo_url"]
+            found = True
+            break
+    if found:
+        save_projects(projects)
+    return found
+
+
 def load_settings() -> dict:
     if not SETTINGS_FILE.exists():
         return {}

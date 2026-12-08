@@ -1,0 +1,28 @@
+<!-- Command Palette Modal (Ctrl+K) -->
+<div class="modal-overlay" :class="{ visible: commandPaletteOpen }" @click.self="closeCommandPalette">
+    <div class="modal palette-modal" id="commandPalette">
+        <div class="palette-input-wrap">
+            <span class="icon" v-html="icon('search', 16)"></span>
+            <input id="command-palette-input"
+                   type="text"
+                   class="palette-input"
+                   v-model="commandPaletteQuery"
+                   placeholder="Tìm dự án, chuyển nhánh, chạy lệnh Git hoặc đổi giao diện..."
+                   @keydown.down.prevent="commandPaletteIndex = Math.min(commandPaletteIndex + 1, Math.max(0, filteredPaletteItems.length - 1))"
+                   @keydown.up.prevent="commandPaletteIndex = Math.max(0, commandPaletteIndex - 1)"
+                   @keydown.enter.prevent="executePaletteItem(filteredPaletteItems[commandPaletteIndex])">
+            <span class="kbd">ESC</span>
+        </div>
+        <div class="palette-list">
+            <div v-if="filteredPaletteItems.length === 0" class="empty-state">Không tìm thấy lệnh hoặc dự án phù hợp</div>
+            <div v-for="(item, idx) in filteredPaletteItems" :key="item.id"
+                 class="palette-item"
+                 :class="{ active: idx === commandPaletteIndex }"
+                 @mouseenter="commandPaletteIndex = idx"
+                 @click="executePaletteItem(item)">
+                <span>[[ item.title ]]</span>
+                <span class="palette-item-meta mono">[[ item.meta ]]</span>
+            </div>
+        </div>
+    </div>
+</div>

@@ -340,9 +340,9 @@ def git_init(project_path: str) -> dict:
     # Create .gitkeep so repo has at least one file
     gitkeep = os.path.join(project_path, ".gitkeep")
     try:
-        with open(gitkeep, "w") as f:
+        with open(gitkeep, "w", encoding="utf-8") as f:
             f.write("")
-    except:
+    except OSError:
         pass
     _run_git_lines(["add", ".gitkeep"], cwd=project_path)
     commit_result = _run_git_lines(["commit", "-m", "Initial commit"], cwd=project_path)

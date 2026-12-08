@@ -1,0 +1,103 @@
+/* ═══════════════════════════════════════════════════════════════════════════
+   Git Smart Manager — Design Tokens (Pro Developer Dark-first + Light Mode)
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+:root {
+    /* Surfaces — Slate / Obsidian Dark */
+    --bg-app: #0d1117;
+    --bg-primary: #0d1117;
+    --bg-secondary: #161b22;
+    --bg-sidebar: #161b22;
+    --bg-surface: #1c2128;
+    --bg-elevated: #22272e;
+    --bg-hover: #2d333b;
+    --bg-active: rgba(99, 102, 241, 0.14);
+
+    /* Borders */
+    --border: #30363d;
+    --border-subtle: #262c36;
+    --border-strong: #444c56;
+
+    /* Text */
+    --text-primary: #e6edf3;
+    --text-secondary: #8b949e;
+    --text-muted: #6e7681;
+
+    /* Accent */
+    --accent: #6366f1;
+    --accent-hover: #4f46e5;
+    --accent-soft: rgba(99, 102, 241, 0.14);
+
+    /* Semantic & Git Colors */
+    --green: #3fb950;
+    --git-added: #3fb950;
+    --yellow: #d29922;
+    --git-modified: #d29922;
+    --red: #f85149;
+    --git-deleted: #f85149;
+    --orange: #fb923c;
+    --blue: #58a6ff;
+    --git-renamed: #58a6ff;
+
+    /* Diff Surfaces */
+    --diff-add-bg: rgba(63, 185, 80, 0.12);
+    --diff-add-gutter: rgba(63, 185, 80, 0.2);
+    --diff-del-bg: rgba(248, 81, 73, 0.12);
+    --diff-del-gutter: rgba(248, 81, 73, 0.2);
+    --diff-hunk-bg: rgba(88, 166, 255, 0.1);
+
+    /* Radii & Shadows */
+    --radius-sm: 6px;
+    --radius: 8px;
+    --radius-lg: 12px;
+    --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.25);
+    --shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+    --shadow-lg: 0 16px 48px rgba(0, 0, 0, 0.55);
+
+    /* Typography */
+    --font: 'Inter', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif;
+    --mono: 'Cascadia Code', 'JetBrains Mono', 'Fira Code', Consolas, monospace;
+}
+
+[data-theme="light"] {
+    --bg-app: #f6f8fa;
+    --bg-primary: #f6f8fa;
+    --bg-secondary: #ffffff;
+    --bg-sidebar: #ffffff;
+    --bg-surface: #ffffff;
+    --bg-elevated: #f3f4f6;
+    --bg-hover: #eaeef2;
+    --bg-active: rgba(99, 102, 241, 0.1);
+
+    --border: #d0d7de;
+    --border-subtle: #e5e7eb;
+    --border-strong: #afb8c1;
+
+    --text-primary: #1f2328;
+    --text-secondary: #57606a;
+    --text-muted: #6e7781;
+
+    --accent: #4f46e5;
+    --accent-hover: #4338ca;
+    --accent-soft: rgba(79, 70, 229, 0.1);
+
+    --green: #1a7f37;
+    --git-added: #1a7f37;
+    --yellow: #9a6700;
+    --git-modified: #9a6700;
+    --red: #cf222e;
+    --git-deleted: #cf222e;
+    --orange: #bc4c00;
+    --blue: #0969da;
+    --git-renamed: #0969da;
+
+    --diff-add-bg: rgba(26, 127, 55, 0.1);
+    --diff-add-gutter: rgba(26, 127, 55, 0.18);
+    --diff-del-bg: rgba(207, 34, 46, 0.1);
+    --diff-del-gutter: rgba(207, 34, 46, 0.18);
+    --diff-hunk-bg: rgba(9, 105, 218, 0.08);
+
+    --shadow-sm: 0 1px 2px rgba(31, 35, 40, 0.06);
+    --shadow: 0 8px 24px rgba(31, 35, 40, 0.12);
+    --shadow-lg: 0 16px 40px rgba(31, 35, 40, 0.16);
+}

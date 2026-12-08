@@ -822,6 +822,73 @@ class TestMassDeleteGuard(unittest.TestCase):
             self.assertTrue(allowed["success"])
 
 
+class TestWazeOtaSupport(unittest.TestCase):
+    def test_find_release_assets_detects_waze_without_polluting_tymap_apk(self):
+        import tempfile
+        from pathlib import Path
+        from gsm.ota_utils import find_release_assets
+
+        with tempfile.TemporaryDirectory() as tmp:
+            waze_dir = Path(tmp) / "waze"
+            waze_dir.mkdir(parents=True)
+            (waze_dir / "TYMAP_Waze_full.apk").write_bytes(b"apk")
+            (waze_dir / "tymap_waze_ota.json").write_text(
+                json.dumps({
+                    "build": {"id": "waze-v1608811", "buildName": "TYMAP Waze #1608811", "otaBuildId": 1608811},
+                    "changelog": "test waze ota"
+                }),
+                encoding="utf-8-sig"
+            )
+            res = find_release_assets(tmp)
+            self.assertEqual(res["apk_path"], "")
+            self.assertTrue(res["has_waze_ota"])
+            self.assertEqual(res["waze_ota_build_id"], 1608811)
+            self.assertTrue(res["waze_apk_path"].endswith("TYMAP_Waze_full.apk"))
+
+    @patch("app.publish_waze_ota")
+    @patch("app.load_projects")
+    def test_api_waze_ota_release_endpoint(self, mock_load, mock_pub):
+        import app as gsm_app
+        mock_load.return_value = [{"id": "p_waze", "path": "C:\\Tdriver", "ota_public_repo_url": "https://github.com/phamngocty/tymapwebside.git"}]
+        mock_pub.return_value = {"success": True, "tag_name": "waze-v1608811", "ota_build_id": 1608811, "logs": ["ok"]}
+        client = gsm_app.app.test_client()
+        resp = client.post("/api/projects/p_waze/waze-ota-release", json={"build_waze": False, "changelog": "note"})
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        self.assertTrue(data["success"])
+        self.assertEqual(data["tag_name"], "waze-v1608811")
+        mock_pub.assert_called_once()
+
+
+class TestRevealFileEndpoint(unittest.TestCase):
+    @patch("app.subprocess.Popen")
+    @patch("app.load_projects")
+    def test_reveal_file_valid_and_traversal_blocked(self, mock_load, mock_popen):
+        import tempfile
+        from pathlib import Path
+        import app as gsm_app
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sample = Path(tmp) / "hello.txt"
+            sample.write_text("hi", encoding="utf-8")
+            mock_load.return_value = [{"id": "p_rev", "path": tmp}]
+            client = gsm_app.app.test_client()
+
+            # Valid file
+            resp = client.post("/api/projects/p_rev/reveal-file", json={"file": "hello.txt"})
+            self.assertEqual(resp.status_code, 200)
+            self.assertTrue(resp.get_json()["success"])
+            mock_popen.assert_called_once()
+
+            # Path traversal blocked
+            resp_bad = client.post("/api/projects/p_rev/reveal-file", json={"file": "../outside.txt"})
+            self.assertEqual(resp_bad.status_code, 400)
+
+            # Missing file
+            resp_miss = client.post("/api/projects/p_rev/reveal-file", json={"file": "nope.txt"})
+            self.assertEqual(resp_miss.status_code, 404)
+
+
 if __name__ == "__main__":
     unittest.main()
 

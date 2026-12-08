@@ -5,13 +5,10 @@ TYMAP & Tdriver — Automated Release & OTA Distribution Tool
 Tự động đồng bộ version vào build.gradle.kts, build APK, đóng gói Firmware, upload lên Gitea NAS Releases, cập nhật version.json và sync NAS Fusion Engine.
 """
 
-import os
 import sys
 import json
 import re
 import subprocess
-import urllib.request
-import urllib.parse
 from pathlib import Path
 
 # Fix Windows console UTF-8 output
@@ -194,13 +191,13 @@ def sync_version_to_nas(version_data):
 
         # 2. Upload GC9A01 BIN nếu có
         if BIN_PATH.exists():
-            print(f"  📤 Đang đồng bộ Firmware GC9A01 BIN sang NAS...")
+            print("  📤 Đang đồng bộ Firmware GC9A01 BIN sang NAS...")
             sftp.put(str(BIN_PATH), f"{dest_dir}/firmware.bin")
             print("  ✅ Đã tải Firmware GC9A01 BIN lên NAS!")
 
         # 3. Upload OLED BIN nếu có
         if OLED_BIN_PATH.exists():
-            print(f"  📤 Đang đồng bộ Firmware OLED BIN sang NAS...")
+            print("  📤 Đang đồng bộ Firmware OLED BIN sang NAS...")
             sftp.put(str(OLED_BIN_PATH), f"{dest_dir}/firmware_oled.bin")
             print("  ✅ Đã tải Firmware OLED BIN lên NAS!")
 

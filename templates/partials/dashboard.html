@@ -1,0 +1,227 @@
+<!-- ═══════ HOME (Dashboard) ═══════ -->
+<div v-if="navTab === 'home' && !selectedProject" class="dashboard">
+    <div class="dashboard-header">
+        <h2><span class="icon" v-html="icon('home', 19)"></span> Trang chủ</h2>
+        <div class="dashboard-actions">
+            <button class="btn btn-secondary" @click="selectWorkingDir">
+                <span class="icon" v-html="icon('folder', 15)"></span> Mở thư mục
+            </button>
+            <button class="btn btn-primary" @click="openAddModal">
+                <span class="icon" v-html="icon('plus', 15)"></span> Thêm dự án
+            </button>
+        </div>
+    </div>
+
+    <!-- Stats Row -->
+    <div v-if="projects.length > 0" class="stats-row">
+        <div class="stat-card">
+            <span class="stat-label">Tổng dự án</span>
+            <span class="stat-value">[[ projects.length ]]</span>
+        </div>
+        <div class="stat-card">
+            <span class="stat-label">Có thay đổi chưa commit</span>
+            <span class="stat-value" style="color:var(--yellow)">[[ projects.filter(p => p.status_summary && p.status_summary.has_changes).length ]]</span>
+        </div>
+        <div class="stat-card">
+            <span class="stat-label">Đang xung đột</span>
+            <span class="stat-value" style="color:var(--red)">[[ projects.filter(p => p.status_summary && p.status_summary.has_conflict).length ]]</span>
+        </div>
+        <div class="stat-card">
+            <span class="stat-label">Kết nối Remote</span>
+            <span class="stat-value" style="font-size:13px;font-family:var(--font);margin-top:4px">
+                <span :style="{ color: settings.has_github_token ? 'var(--green)' : 'var(--text-muted)' }">GitHub [[ settings.has_github_token ? 'OK' : 'Chưa nối' ]]</span>
+                &middot;
+                <span :style="{ color: giteaOffline ? 'var(--yellow)' : (settings.gitea_server_url ? 'var(--green)' : 'var(--text-muted)') }">Gitea [[ giteaOffline ? 'Offline' : (settings.gitea_server_url ? 'OK' : 'Chưa nối') ]]</span>
+            </span>
+        </div>
+    </div>
+
+    <div v-if="filteredProjects.length === 0 && giteaRepos.length === 0" class="panel-card" style="text-align:center;padding:40px 20px">
+        <div class="icon" style="margin-bottom:10px;color:var(--accent)" v-html="icon('folder', 36)"></div>
+        <h3 style="margin-bottom:6px">Chưa có dự án nào</h3>
+        <p style="color:var(--text-secondary);margin-bottom:16px">Mở thư mục dự án trên máy hoặc clone repository từ GitHub/Gitea để bắt đầu.</p>
+        <div style="display:flex;gap:10px;justify-content:center">
+            <button class="btn btn-primary btn-lg" @click="selectWorkingDir">Mở thư mục</button>
+            <button class="btn btn-secondary btn-lg" @click="navTab='clone'">Clone Repo</button>
+        </div>
+    </div>
+
+    <div v-if="filteredProjects.length > 0" class="section">
+        <div class="section-header">
+            <h3><span class="icon" v-html="icon('folder', 15)"></span> Dự án Local</h3>
+            <span class="project-count-badge">[[ filteredProjects.length ]]</span>
+        </div>
+        <div class="repo-grid">
+            <div v-for="proj in filteredProjects" :key="proj.id"
+                 class="repo-card"
+                 :class="'status-' + statusClass(proj)"
+                 @click="selectProject(proj)">
+                <div class="repo-card-header">
+                    <span class="status-dot-lg" :class="statusClass(proj)"></span>
+                    <span class="repo-card-name">[[ proj.name ]]</span>
+                </div>
+                <div class="repo-card-path mono">[[ proj.path ]]</div>
+                <div class="repo-card-remotes">
+                    <span v-if="proj.github_remote" class="remote-tag github">GitHub</span>
+                    <span v-if="proj.gitea_remote" class="remote-tag gitea">Gitea</span>
+                    <span v-if="!proj.github_remote && !proj.gitea_remote" class="remote-tag local">Local</span>
+                    <span v-if="proj.enable_ota" class="remote-tag" style="color:var(--accent);border-color:rgba(99,102,241,0.35)">OTA</span>
+                </div>
+                <div class="repo-card-footer">
+                    <span class="mono" v-if="proj.status_summary">
+                        <span class="icon" v-html="icon('branch', 12)"></span> [[ proj.status_summary.branch ]]
+                    </span>
+                    <span v-if="proj.status_summary && proj.status_summary.has_changes" style="color:var(--yellow);font-weight:500">Có thay đổi</span>
+                    <span v-else-if="proj.status_summary && proj.status_summary.has_conflict" style="color:var(--red);font-weight:600">Xung đột</span>
+                    <span v-else style="color:var(--green)">Sạch</span>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div v-if="giteaOffline" class="offline-banner" style="margin-top:16px">
+        <span>Gitea NAS đang offline hoặc quá thời gian phản hồi (5s). Các thao tác Git cục bộ vẫn hoạt động bình thường.</span>
+        <button class="btn btn-sm btn-secondary" @click="fetchDashboardGiteaRepos">Thử lại</button>
+    </div>
+
+    <div v-if="giteaRepos.length > 0" class="section" style="margin-top:20px">
+        <div class="section-header">
+            <h3><span class="icon" v-html="icon('server', 15)"></span> Kho Gitea</h3>
+            <button class="btn btn-secondary btn-xs" @click="fetchDashboardGiteaRepos">Làm mới</button>
+        </div>
+        <div class="repo-grid">
+            <div v-for="repo in giteaRepos" :key="repo.id" class="repo-card">
+                <div class="repo-card-header">
+                    <span class="icon" v-html="icon('server', 15)"></span>
+                    <span class="repo-card-name">[[ repo.name ]]</span>
+                </div>
+                <div class="repo-card-path mono">[[ repo.clone_url ]]</div>
+                <div class="repo-card-remotes">
+                    <span class="remote-tag gitea">Gitea</span>
+                    <span v-if="repo.private" class="repo-badge private">Private</span>
+                    <span v-else class="repo-badge public">Public</span>
+                </div>
+                <div class="repo-card-footer">
+                    <span class="mono">[[ repo.default_branch ]]</span>
+                    <button class="btn btn-primary btn-xs" @click.stop="cloneGiteaRepo(repo)" :disabled="giteaImporting === repo.id">
+                        [[ giteaImporting === repo.id ? 'Đang clone...' : 'Clone' ]]
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- ═══════ CLONE TAB ═══════ -->
+<div v-if="navTab === 'clone' && !selectedProject" class="dashboard">
+    <div class="dashboard-header"><h2><span class="icon" v-html="icon('download', 19)"></span> Clone Repository</h2></div>
+    <div class="panel-card" style="max-width:560px">
+        <div class="form-group">
+            <label>URL Repository *</label>
+            <input type="text" v-model="cloneForm.url" class="form-input mono" placeholder="https://github.com/user/repo.git">
+        </div>
+        <div class="form-group">
+            <label>Thư mục đích *</label>
+            <div class="input-row">
+                <input type="text" v-model="cloneForm.targetDir" class="form-input mono" placeholder="C:\Projects\my-repo">
+                <button class="btn btn-secondary" @click="browseDir('clone')">Duyệt...</button>
+            </div>
+        </div>
+        <button class="btn btn-primary btn-full" @click="submitClone" :disabled="cloning || !cloneForm.url || !cloneForm.targetDir">
+            [[ cloning ? 'Đang clone...' : 'Clone Repository' ]]
+        </button>
+        <div v-if="cloneProgress" class="result-box" style="margin-top:10px">[[ cloneProgress ]]</div>
+    </div>
+</div>
+
+<!-- ═══════ CREATE REPO TAB ═══════ -->
+<div v-if="navTab === 'create' && !selectedProject" class="dashboard">
+    <div class="dashboard-header"><h2><span class="icon" v-html="icon('plus', 19)"></span> Tạo Repository mới</h2></div>
+    <div class="panel-card" style="max-width:560px">
+        <div class="form-group">
+            <label>Tên Repository *</label>
+            <input type="text" v-model="createForm.name" class="form-input" placeholder="my-awesome-project">
+        </div>
+        <div class="form-group">
+            <label>Mô tả</label>
+            <input type="text" v-model="createForm.description" class="form-input" placeholder="Mô tả ngắn gọn">
+        </div>
+        <div class="form-group">
+            <label>Thư mục cha trên máy *</label>
+            <div class="input-row">
+                <input type="text" v-model="createForm.targetDir" class="form-input mono" placeholder="C:\Projects">
+                <button class="btn btn-secondary" @click="browseDir('create')">Duyệt...</button>
+            </div>
+        </div>
+        <div class="form-group" style="display:flex;gap:16px;flex-wrap:wrap">
+            <label class="checkbox-label"><input type="checkbox" v-model="createForm.github"> Tạo trên GitHub</label>
+            <label class="checkbox-label"><input type="checkbox" v-model="createForm.gitea"> Tạo trên Gitea</label>
+            <label class="checkbox-label"><input type="checkbox" v-model="createForm.private"> Private</label>
+        </div>
+        <button class="btn btn-primary btn-full" @click="submitCreate" :disabled="creating || !createForm.name || !createForm.targetDir">
+            [[ creating ? 'Đang tạo...' : 'Tạo & Clone về máy' ]]
+        </button>
+        <div v-if="createProgress" class="result-box" style="margin-top:10px">[[ createProgress ]]</div>
+    </div>
+</div>
+
+<!-- ═══════ GITEA BROWSE TAB ═══════ -->
+<div v-if="navTab === 'gitea_browse' && !selectedProject" class="dashboard">
+    <div class="dashboard-header">
+        <h2><span class="icon" v-html="icon('server', 19)"></span> Kho Gitea</h2>
+        <button class="btn btn-secondary" @click="fetchDashboardGiteaRepos" :disabled="giteaLoading">Làm mới</button>
+    </div>
+    <div v-if="giteaOffline" class="offline-banner">
+        <span>Không thể kết nối máy chủ Gitea (timeout 5s).</span>
+        <button class="btn btn-sm btn-secondary" @click="fetchDashboardGiteaRepos">Thử lại</button>
+    </div>
+    <div v-if="giteaLoading" class="empty-state">Đang tải danh sách kho Gitea...</div>
+    <div v-else-if="giteaRepos.length === 0" class="empty-state">Chưa có dữ liệu kho Gitea hoặc chưa cấu hình trong Cài đặt.</div>
+    <div v-else class="repo-grid">
+        <div v-for="repo in giteaRepos" :key="repo.id" class="repo-card">
+            <div class="repo-card-header"><span class="repo-card-name">[[ repo.name ]]</span></div>
+            <div class="repo-card-path mono">[[ repo.clone_url ]]</div>
+            <div class="repo-card-footer">
+                <span class="mono">[[ repo.default_branch ]]</span>
+                <button class="btn btn-primary btn-xs" @click="cloneGiteaRepo(repo)" :disabled="giteaImporting === repo.id">Clone</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- ═══════ GITHUB BROWSE TAB ═══════ -->
+<div v-if="navTab === 'github_browse' && !selectedProject" class="dashboard">
+    <div class="dashboard-header">
+        <h2><span class="icon" v-html="icon('github', 19)"></span> Kho GitHub</h2>
+        <div class="dashboard-actions">
+            <input type="text" v-model="githubSearchQuery" class="form-input" style="width:220px" placeholder="Lọc theo tên...">
+            <button class="btn btn-secondary" @click="fetchDashboardGithubRepos" :disabled="githubLoading">Làm mới</button>
+        </div>
+    </div>
+    <div v-if="githubOffline" class="offline-banner">
+        <span>GitHub API không phản hồi hoặc đang ngoại tuyến (timeout 5s).</span>
+        <button class="btn btn-sm btn-secondary" @click="fetchDashboardGithubRepos">Thử lại</button>
+    </div>
+    <div v-if="githubError && !githubOffline" class="result-box error" style="margin-bottom:12px">[[ githubError ]]</div>
+    <div v-if="githubLoading" class="empty-state">Đang tải danh sách kho GitHub...</div>
+    <div v-else-if="filteredGithubRepos.length === 0" class="empty-state">Không tìm thấy repository GitHub nào.</div>
+    <div v-else class="repo-grid">
+        <div v-for="repo in filteredGithubRepos" :key="repo.id" class="repo-card">
+            <div class="repo-card-header">
+                <span class="repo-card-name">[[ repo.full_name || repo.name ]]</span>
+            </div>
+            <div class="repo-card-path">[[ repo.description || repo.clone_url ]]</div>
+            <div class="repo-card-remotes">
+                <span class="remote-tag github">GitHub</span>
+                <span v-if="repo.private" class="repo-badge private">Private</span>
+                <span v-else class="repo-badge public">Public</span>
+            </div>
+            <div class="repo-card-footer">
+                <span class="mono">[[ repo.default_branch ]]</span>
+                <button class="btn btn-primary btn-xs" @click="cloneGithubRepo(repo)" :disabled="githubImporting === repo.id">
+                    [[ githubImporting === repo.id ? 'Đang clone...' : 'Clone' ]]
+                </button>
+            </div>
+        </div>
+    </div>
+</div>

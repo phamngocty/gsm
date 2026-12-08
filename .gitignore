@@ -2,7 +2,13 @@ __pycache__/
 *.py[cod]
 *$py.class
 .pytest_cache/
+.ruff_cache/
+.venv/
 .vscode/
 .idea/
 *.log
+*.tmp
+*.bak
 old/
+test_init*/
+test_push*/
